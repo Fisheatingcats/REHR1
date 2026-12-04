@@ -10,6 +10,8 @@
 #include "game/role_selection.hpp"
 #include "game/entry_menu.hpp"
 #include "game/input_mapping.hpp"
+#include "game/settings.hpp"
+#include "game/save_repository.hpp"
 #include "platform/host.hpp"
 #include "platform/audio.hpp"
 #include "platform/font.hpp"
@@ -48,7 +50,7 @@ static_assert(padcode::kButtonDpadRight == SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
 enum class AppScene { Entry, RoleSelect, Play };
 
 // Main.makerMc/helpMc/setKeyBoard are shown above the title menu by their show buttons.
-enum class EntryOverlay { None, Help, Maker, KeyMap };
+enum class EntryOverlay { None, Help, Maker, KeyMap, Settings };
 
 // --smoke-flow drives the scripted regression through named stages instead of
 // bare integers. The two "To..." stages are the village walks after closing a
@@ -166,7 +168,8 @@ void stepRolePreview(RolePreviewMotion& motion, int targetGroup) {
 void drawRoleSelection(SDL_Renderer* renderer, SDL_Texture* screen,
                        const std::array<SDL_Texture*, 16>& previews, const RoleChoiceAssets& choice,
                        const RoleSelection& role, const RolePreviewMotion& motion, const Font& font,
-                       const std::string& name, bool nameFocused, const char* noticeText, int noticeFrames) {
+                       const std::string& name, bool nameFocused, const char* noticeText, int noticeFrames,
+                       bool gamepadMode, int roleCursor) {
     SDL_RenderCopy(renderer, screen, nullptr, nullptr);
     if (font.ready()) {
         font.draw(renderer, kLetterText, 89, 225, white, 15, 205);
@@ -204,12 +207,21 @@ void drawRoleSelection(SDL_Renderer* renderer, SDL_Texture* screen,
         SDL_RenderCopy(renderer, preview, nullptr, &target);
         SDL_SetTextureAlphaMod(preview, 255);
     }
-    const auto border = [&](int x, int y, int w, int h) {
-        color(renderer, blue); const SDL_Rect rect{x, y, w, h}; SDL_RenderDrawRect(renderer, &rect);
+    const auto border = [&](int x, int y, int w, int h, SDL_Color tint) {
+        color(renderer, tint); const SDL_Rect rect{x, y, w, h}; SDL_RenderDrawRect(renderer, &rect);
     };
-    border(role.female() ? 803 : 663, 143, 95, 100);
-    border(640 + (role.appearance() - 1) * 75, 264, 60, 60);
-    border(role.mage() ? 715 : 640, 342, 60, 60);
+    border(role.female() ? 803 : 663, 143, 95, 100, blue);
+    border(640 + (role.appearance() - 1) * 75, 264, 60, 60, blue);
+    border(role.mage() ? 715 : 640, 342, 60, 60, blue);
+    if (gamepadMode) {
+        const std::array<SDL_Rect, 5> focusRects{{
+            {658, 138, 245, 110}, {635, 259, 295, 70}, {635, 337, 150, 70},
+            {664, 423, 194, 28}, {690, 500, 190, 45}
+        }};
+        const SDL_Rect& focus = focusRects[std::size_t(std::clamp(roleCursor, 0, 4))];
+        border(focus.x, focus.y, focus.w, focus.h, gold);
+        border(focus.x + 1, focus.y + 1, focus.w - 2, focus.h - 2, gold);
+    }
     fill(renderer, {667, 426, 188, 22}, {244, 244, 238, 255});
     if (font.ready()) {
         std::string shown = name;
@@ -217,7 +229,7 @@ void drawRoleSelection(SDL_Renderer* renderer, SDL_Texture* screen,
             removeLastCodepoint(shown); // keep the caret visible, so show the head
         }
         font.draw(renderer, shown.c_str(), 676, 429, {28, 28, 28, 255}, 18, 176);
-        if (nameFocused) {
+        if (nameFocused && !gamepadMode) {
             const int caret = 676 + font.textWidth(shown.c_str(), 18) + 1;
             fill(renderer, {caret, 430, 2, 15}, {28, 28, 28, 255});
         }
@@ -226,9 +238,12 @@ void drawRoleSelection(SDL_Renderer* renderer, SDL_Texture* screen,
     }
     fill(renderer, {610, 544, 335, 42}, {13,22,34,235});
     if (font.ready()) {
-        font.draw(renderer, "ENTER START  Q/E SEX  1-4 LOOK  TAB CLASS", 618, 549, white, 11);
+        const char* hint = gamepadMode
+            ? "十字键/摇杆 选区  A 确认  X 职业  Y 改名  + 开始  B 返回"
+            : "ENTER START  Q/E SEX  1-4 LOOK  TAB CLASS";
+        font.draw(renderer, hint, 618, 549, white, 11, 320);
     } else {
-        text(renderer, 620, 553, "ENTER TO START  Q E SEX  1 4 LOOK", 1, white);
+        text(renderer, 620, 553, gamepadMode ? "PAD MOVE  A START  X CLASS  B BACK" : "ENTER TO START  Q E SEX  1 4 LOOK", 1, white);
     }
     if (noticeFrames > 0 && noticeText) {
         fill(renderer, {252, 560, 456, 30}, {13, 22, 34, 230});
@@ -1492,7 +1507,8 @@ bool loadEntryAssets(SDL_Renderer* renderer, const std::string& dir, EntryAssets
 }
 
 void drawEntryMenu(SDL_Renderer* renderer, const EntryAssets& entry, int pageIndex, const EntryButton* buttons,
-                   int count, int selection, bool pressed, const char* footer, int noticeFrames, const char* notice) {
+                   int count, int selection, bool pressed, const char* footer, int noticeFrames, const char* notice,
+                   const Font& font, bool gamepadMode) {
     SDL_RenderCopy(renderer, entry.background, nullptr, nullptr);
     SDL_RenderCopy(renderer, entry.pages[pageIndex], nullptr, &entry.pageDest[pageIndex]);
     for (int i = 0; i < count; ++i) {
@@ -1501,7 +1517,11 @@ void drawEntryMenu(SDL_Renderer* renderer, const EntryAssets& entry, int pageInd
         SDL_RenderCopy(renderer, texture, nullptr, &button.dest);
     }
     fill(renderer, {8, 8, 944, 22}, {10, 10, 14, 205});
-    text(renderer, 18, 15, footer, 1, white);
+    if (gamepadMode && font.ready()) {
+        font.draw(renderer, footer, 18, 12, white, 13);
+    } else {
+        text(renderer, 18, 15, footer, 1, white);
+    }
     if (noticeFrames > 0 && notice) {
         fill(renderer, {252, 548, 456, 30}, {13, 22, 34, 230});
         text(renderer, 268, 557, notice, 1, gold);
@@ -1510,10 +1530,15 @@ void drawEntryMenu(SDL_Renderer* renderer, const EntryAssets& entry, int pageInd
 
 // Original help panel with its three-frame helpMC. Prev/next wrap around the
 // clip exactly like Main.helpPrev/helpNext; back leaves the panel.
-void drawHelpOverlay(SDL_Renderer* renderer, const EntryAssets& entry, const HelpBrowser& help, const Font& font) {
+void drawHelpOverlay(SDL_Renderer* renderer, const EntryAssets& entry, const HelpBrowser& help,
+                     const Font& font, bool gamepadMode) {
     SDL_RenderCopy(renderer, entry.help[std::size_t(help.page() - 1)], nullptr, nullptr);
     fill(renderer, {8, 8, 944, 22}, {10, 10, 14, 205});
-    text(renderer, 18, 15, "HELP  LEFT/RIGHT OR A/D TURN PAGE  ESC BACK", 1, white);
+    if (gamepadMode && font.ready()) {
+        font.draw(renderer, "帮助页   左/右翻页   B 返回   支持触屏点击按钮", 18, 12, white, 13);
+    } else {
+        text(renderer, 18, 15, "HELP  LEFT/RIGHT OR A/D TURN PAGE  ESC BACK", 1, white);
+    }
     if (font.ready()) {
         const std::string label = "帮助 " + std::to_string(help.page()) + " / 3";
         font.draw(renderer, label.c_str(), 800, 12, white, 15);
@@ -1524,12 +1549,14 @@ void drawHelpOverlay(SDL_Renderer* renderer, const EntryAssets& entry, const Hel
 // itself; the port author line is drawn below them. The original close button
 // sits partly outside the 960 px stage at (918, 38), so the visible corner
 // plus ESC/Back closes the page.
-void drawMakerOverlay(SDL_Renderer* renderer, const EntryAssets& entry, const Font& font) {
+void drawMakerOverlay(SDL_Renderer* renderer, const EntryAssets& entry, const Font& font, bool gamepadMode) {
     SDL_RenderCopy(renderer, entry.maker, nullptr, nullptr);
     fill(renderer, {0, 582, kStageWidth, 18}, {26, 16, 8, 215});
     if (font.ready()) {
-        font.draw(renderer, "移植作者：WestTower (GitHub)   原版作者与制作信息保留自原游戏   ESC / 右上角关闭",
-                  12, 584, {255, 233, 184, 255}, 12, kStageWidth - 24);
+        const char* hint = gamepadMode
+            ? "移植作者：WestTower (GitHub)   原版作者与制作信息保留自原游戏   按 B 或触屏右上角返回"
+            : "移植作者：WestTower (GitHub)   原版作者与制作信息保留自原游戏   ESC / 右上角关闭";
+        font.draw(renderer, hint, 12, 584, {255, 233, 184, 255}, 12, kStageWidth - 24);
     } else {
         text(renderer, 12, 587, "ORIGINAL CREDITS ABOVE  PORT BY WESTTOWER (GITHUB)  ESC CLOSE", 1, {255, 233, 184, 255});
     }
@@ -1646,7 +1673,8 @@ void draw(SDL_Renderer* renderer, const CharacterFrames& characterFrames, const 
                    const RoleChoiceAssets& choice, int headIcon, const SkillEffectAssets& effects,
                    const LightAssets& lights, const WordAssets& words, const ItemAssets& itemAssets,
                    PetBattleAssets& petBattle, const TipBannerState& petTip,
-                   const std::array<BossAssets, kBossIndexMax>& bossAssets, const BossBoardAssets& bossBoard) {
+                   const std::array<BossAssets, kBossIndexMax>& bossAssets, const BossBoardAssets& bossBoard,
+                   bool gamepadMode, int mapSelectedId) {
     color(renderer, {17,27,40,255});
     SDL_RenderClear(renderer);
     const Actor& player = battle.player();
@@ -2176,17 +2204,28 @@ void draw(SDL_Renderer* renderer, const CharacterFrames& characterFrames, const 
             if (ui[2]) { SDL_RenderCopy(renderer, ui[2], nullptr, nullptr); }
             for (std::size_t i = 0; i < mapButtons.size(); ++i) {
                 if (hasMapId(unlockedMaps, int(i) + 1) && mapButtons[i]) {
-                    SDL_SetTextureAlphaMod(mapButtons[i], Uint8(mapButtonAlpha(mapButtonState.frame[i])));
+                    const bool isSel = gamepadMode && int(i) + 1 == mapSelectedId;
+                    SDL_SetTextureAlphaMod(mapButtons[i], Uint8(isSel ? 255 : mapButtonAlpha(mapButtonState.frame[i])));
                     SDL_RenderCopy(renderer, mapButtons[i], nullptr, nullptr);
                     SDL_SetTextureAlphaMod(mapButtons[i], 255);
                 }
             }
             fill(renderer, {100, 488, 760, 75}, {13,22,34,230});
-            text(renderer, 104, 500, "1 UPPER MAP  ENTER LEVEL 1", 2, white);
-            if (hasMapId(unlockedMaps, 2)) {
-                text(renderer, 104, 526, "2 LOWER MAP  ENTER LEVEL 2   ESC BACK", 2, muted);
+            if (gamepadMode && hudFont.ready()) {
+                std::string mapLine = mapSelectedId > 0
+                    ? ("已选关卡: 第 " + std::to_string(mapSelectedId) + " 关   十字键/摇杆 选关   A 进入关卡")
+                    : "暂无可进入关卡";
+                hudFont.draw(renderer, mapLine.c_str(), 116, 498, gold, 14);
+                hudFont.draw(renderer, "B 返回村庄   也可直接触屏点击地图关卡图标或点此返回", 116, 526, white, 12);
+                fill(renderer, {764, 502, 82, 34}, {48, 72, 98, 240});
+                hudFont.draw(renderer, "返回村庄", 775, 511, gold, 13);
             } else {
-                text(renderer, 104, 526, "CLEAR LEVEL 1 TO UNLOCK THE LOWER MAP   ESC BACK", 2, muted);
+                text(renderer, 104, 500, "1 UPPER MAP  ENTER LEVEL 1", 2, white);
+                if (hasMapId(unlockedMaps, 2)) {
+                    text(renderer, 104, 526, "2 LOWER MAP  ENTER LEVEL 2   ESC BACK", 2, muted);
+                } else {
+                    text(renderer, 104, 526, "CLEAR LEVEL 1 TO UNLOCK THE LOWER MAP   ESC BACK", 2, muted);
+                }
             }
         } else if (village.view() == VillageView::Equipment) {
             // The dynamic pet window is drawn by drawPetPanel after the main
@@ -2199,6 +2238,10 @@ void draw(SDL_Renderer* renderer, const CharacterFrames& characterFrames, const 
                 text(renderer, 177, 214, "WEAPON", 1, white); text(renderer, 242, 214, "ARMOR", 1, white); text(renderer, 305, 214, "GEM", 1, white);
                 fill(renderer, {175 + village.equipmentTab() * 64, 232, 54, 2}, blue);
                 text(renderer, 474, 326, "0", 1, white);
+                if (gamepadMode && hudFont.ready()) {
+                    fill(renderer, {160, 508, 650, 24}, {13, 22, 34, 225});
+                    hudFont.draw(renderer, "L/R/十字键 切换分页   X 帮助说明   A/B 关闭   支持触屏点击", 172, 513, gold, 12);
+                }
             } else {
                 fill(renderer, {150, 150, 660, 300}, {13,22,34,245});
                 text(renderer, 185, 180, "EQUIPMENT", 3, white);
@@ -2220,9 +2263,12 @@ void draw(SDL_Renderer* renderer, const CharacterFrames& characterFrames, const 
         text(renderer, 280, 282, pause.paused() ? (!pause.focused ? "CLICK WINDOW TO CONTINUE" : "P ENTER OR CLICK TO RESUME") :
              campaign && player.hp > 0 ? "GO TO EXIT AFTER THE CELEBRATION" : "R OR PAD Y TO RESET", 2, muted);
         if (pause.paused()) {
-            fill(renderer, {280, 306, 170, 24}, {42, 68, 92, 240});
-            if (hudFont.ready()) { hudFont.draw(renderer, "按键映射设置 (TAB / -)", 290, 310, gold, 13); }
-            else { text(renderer, 290, 312, "TAB KEYMAP", 2, gold); }
+            fill(renderer, {280, 306, 200, 26}, {42, 68, 92, 240});
+            if (hudFont.ready()) {
+                hudFont.draw(renderer, gamepadMode ? "系统设置与存档 (+ / 触屏)" : "系统设置与存档 (TAB / 点击)", 290, 311, gold, 13);
+            } else {
+                text(renderer, 290, 313, "SETTINGS", 2, gold);
+            }
         }
     }
 }
@@ -2256,7 +2302,7 @@ const char* materialName(int id) {
 }
 
 void drawBag(SDL_Renderer* renderer, const BagAssets& assets, const BagState& bag,
-             const SourceScene& scene, const Font& font) {
+             const SourceScene& scene, const Font& font, bool gamepadMode) {
     if (!assets.ready) { return; }
     const auto& inventory = scene.inventory();
     const auto blit = [&](SDL_Texture* texture, int x, int y, int w, int h) {
@@ -2274,7 +2320,8 @@ void drawBag(SDL_Renderer* renderer, const BagAssets& assets, const BagState& ba
         heroLine << "Lv" << scene.growth().level() << "  HP " << scene.hero().body.hp << '/' << scene.growth().maxHp()
                  << "  MP " << scene.hero().mp << '/' << scene.growth().maxMp();
         font.draw(renderer, heroLine.str().c_str(), ox + 16, oy + 46, white, 12);
-        font.draw(renderer, "B关闭 TAB切换 ENTER装备 E强化", ox + 180, oy + 46, muted, 10);
+        font.draw(renderer, gamepadMode ? "B关闭 L/R切页 A装备 X强化" : "B关闭 TAB切换 ENTER装备 E强化",
+                  ox + 180, oy + 46, muted, 10);
         fill(renderer, {ox + 12, oy + 238, 336, 128}, {13,22,34,232});
         font.draw(renderer, "已装备", ox + 18, oy + 246, gold, 13);
         int line = 0;
@@ -2358,7 +2405,9 @@ void drawBag(SDL_Renderer* renderer, const BagAssets& assets, const BagState& ba
     counts << "持有: 幸运x" << scene.materialCount(2003) << "  祝福x" << scene.materialCount(2005)
            << "  保护x" << scene.materialCount(2004);
     font.draw(renderer, counts.str().c_str(), ox + 300, oy + 198, muted, 11);
-    font.draw(renderer, "ENTER 开始强化   ESC 返回   1/2/3 切换宝石", ox + 24, oy + 340, white, 12);
+    font.draw(renderer, gamepadMode ? "X 开始强化   Y 幸运  L 祝福  R 保护   A/B 返回"
+                                    : "ENTER 开始强化   ESC 返回   1/2/3 切换宝石",
+              ox + 24, oy + 340, white, 12);
     if (bag.noticeTicks > 0 && !bag.notice.empty()) {
         font.draw(renderer, bag.notice.c_str(), ox + 24, oy + 366, gold, 13);
     }
@@ -2426,26 +2475,57 @@ bool isPadBindingActive(SDL_GameController* controller, int code) {
 }
 
 /**
- * 按键映射设置界面状态。
+ * 根据当前界面语言返回对应文本（默认简体中文）。
+ */
+inline const char* trText(AppLanguage lang, const char* zh, const char* en) {
+    return lang == AppLanguage::EnUs ? en : zh;
+}
+
+/**
+ * 返回按键映射动作在当前语言下的显示名称。
+ */
+inline const char* actionLabel(int index, AppLanguage lang) {
+    static constexpr const char* kEnLabels[InputMapping::kActionCount] = {
+        "Move Left", "Move Right", "Up / Interact", "Down / Ladder",
+        "Jump", "Attack", "Skill", "Quick Skill 1",
+        "Quick Skill 2", "Quick Skill 3", "Quick Skill 4",
+        "Bag / Enhance", "Pause / Settings", "Reset Scene", "Mute Audio"
+    };
+    if (lang == AppLanguage::EnUs && index >= 0 && index < InputMapping::kActionCount) {
+        return kEnLabels[index];
+    }
+    if (index >= 0 && index < InputMapping::kActionCount) {
+        return actionMetaTable()[size_t(index)].label;
+    }
+    return "";
+}
+
+/**
+ * 按键映射设置界面状态（按当前输入设备优先显示手柄或键盘）。
  */
 struct KeyMapUiState {
     static constexpr int kPanelX = 90;
     static constexpr int kPanelY = 36;
     static constexpr int kPanelW = 780;
     static constexpr int kPanelH = 528;
-    static constexpr int kRowTop = kPanelY + 72;
-    static constexpr int kRowH = 25;
-    static constexpr int kKeyColX = kPanelX + 270;
-    static constexpr int kPadColX = kPanelX + 510;
-    static constexpr int kColW = 220;
-    static constexpr int kFooterY = kPanelY + 462;
+    static constexpr int kTabY = kPanelY + 44;
+    static constexpr int kTabH = 26;
+    static constexpr int kTabPadX = kPanelX + 24;
+    static constexpr int kTabKeyX = kPanelX + 204;
+    static constexpr int kTabW = 168;
+    static constexpr int kRowTop = kPanelY + 78;
+    static constexpr int kRowH = 24;
+    static constexpr int kValColX = kPanelX + 320;
+    static constexpr int kValColW = 416;
+    static constexpr int kFooterY = kPanelY + 464;
     static constexpr int kFooterRowReset = InputMapping::kActionCount;
     static constexpr int kFooterRowClose = InputMapping::kActionCount + 1;
     static constexpr int kTotalRows = InputMapping::kActionCount + 2;
 
     bool open = false;
     int row = 0;
-    int column = 0;
+    int column = 1; // 0 = 键盘, 1 = 手柄
+    bool showGamepad = true;
     bool capturing = false;
     std::string status;
     bool prevZl = false;
@@ -2453,19 +2533,20 @@ struct KeyMapUiState {
 };
 
 /**
- * 绘制键盘与手柄自由映射设置面板。
+ * 绘制键盘与手柄自由映射设置面板；默认高亮并仅展示当前激活设备页签。
  * @param renderer 目标渲染器。
  * @param mapping 当前映射表。
  * @param ui 面板交互状态。
  * @param font 界面字体。
+ * @param lang 当前语言。
  */
 void drawKeyMapOverlay(SDL_Renderer* renderer, const InputMapping& mapping,
-                       const KeyMapUiState& ui, const Font& font) {
+                       const KeyMapUiState& ui, const Font& font, AppLanguage lang) {
     if (!ui.open) { return; }
-    fill(renderer, {0, 0, kStageWidth, kStageHeight}, {8, 12, 18, 165});
+    fill(renderer, {0, 0, kStageWidth, kStageHeight}, {8, 12, 18, 175});
     fill(renderer, {KeyMapUiState::kPanelX, KeyMapUiState::kPanelY, KeyMapUiState::kPanelW, KeyMapUiState::kPanelH},
-         {22, 28, 38, 245});
-    color(renderer, {92, 130, 164, 255});
+         {22, 28, 38, 248});
+    color(renderer, {168, 124, 62, 255});
     const SDL_Rect border{KeyMapUiState::kPanelX, KeyMapUiState::kPanelY, KeyMapUiState::kPanelW, KeyMapUiState::kPanelH};
     SDL_RenderDrawRect(renderer, &border);
 
@@ -2474,65 +2555,79 @@ void drawKeyMapOverlay(SDL_Renderer* renderer, const InputMapping& mapping,
         else { text(renderer, x, y + 2, str, 1, tint); }
     };
 
-    drawText("按键映射设置 (键盘 & 手柄自由绑定)", KeyMapUiState::kPanelX + 24, KeyMapUiState::kPanelY + 14, gold, 18);
-    drawText("动作", KeyMapUiState::kPanelX + 28, KeyMapUiState::kPanelY + 46, muted, 13);
-    drawText("键盘按键", KeyMapUiState::kKeyColX + 10, KeyMapUiState::kPanelY + 46, muted, 13);
-    drawText("手柄按键", KeyMapUiState::kPadColX + 10, KeyMapUiState::kPanelY + 46, muted, 13);
-    fill(renderer, {KeyMapUiState::kPanelX + 20, KeyMapUiState::kPanelY + 66, KeyMapUiState::kPanelW - 40, 1}, {70, 92, 114, 255});
+    const char* title = ui.showGamepad
+        ? trText(lang, "按键设置 · 手柄键位映射 (Switch / 手柄模式)", "Controls · Gamepad Mapping")
+        : trText(lang, "按键设置 · 键盘键位映射 (键盘模式)", "Controls · Keyboard Mapping");
+    drawText(title, KeyMapUiState::kPanelX + 24, KeyMapUiState::kPanelY + 12, gold, 17);
+
+    // 顶部设备切换选项卡：允许玩家自由查看或编辑手柄 / 键盘页。
+    fill(renderer, {KeyMapUiState::kTabPadX, KeyMapUiState::kTabY, KeyMapUiState::kTabW, KeyMapUiState::kTabH},
+         ui.showGamepad ? SDL_Color{68, 102, 138, 245} : SDL_Color{34, 44, 58, 220});
+    drawText(trText(lang, "手柄 (Gamepad)", "Gamepad"), KeyMapUiState::kTabPadX + 22, KeyMapUiState::kTabY + 5,
+             ui.showGamepad ? gold : muted, 13);
+
+    fill(renderer, {KeyMapUiState::kTabKeyX, KeyMapUiState::kTabY, KeyMapUiState::kTabW, KeyMapUiState::kTabH},
+         !ui.showGamepad ? SDL_Color{68, 102, 138, 245} : SDL_Color{34, 44, 58, 220});
+    drawText(trText(lang, "键盘 (Keyboard)", "Keyboard"), KeyMapUiState::kTabKeyX + 22, KeyMapUiState::kTabY + 5,
+             !ui.showGamepad ? gold : muted, 13);
+
+    drawText(trText(lang, "L/R 或 Tab 切换设备", "L/R or Tab: Switch"),
+             KeyMapUiState::kPanelX + 540, KeyMapUiState::kTabY + 6, muted, 12);
+    fill(renderer, {KeyMapUiState::kPanelX + 20, KeyMapUiState::kPanelY + 73, KeyMapUiState::kPanelW - 40, 1},
+         {78, 98, 122, 255});
 
     const auto& meta = actionMetaTable();
+    const int activeCol = ui.showGamepad ? 1 : 0;
     for (int i = 0; i < InputMapping::kActionCount; ++i) {
         const int y = KeyMapUiState::kRowTop + i * KeyMapUiState::kRowH;
         const bool selectedRow = ui.row == i;
         if (selectedRow) {
             fill(renderer, {KeyMapUiState::kPanelX + 20, y, KeyMapUiState::kPanelW - 40, KeyMapUiState::kRowH - 2},
-                 {42, 58, 78, 210});
+                 {42, 58, 78, 215});
         }
         const auto& b = mapping.binding(meta[size_t(i)].action);
-        drawText(meta[size_t(i)].label, KeyMapUiState::kPanelX + 28, y + 4, selectedRow ? white : SDL_Color{200, 212, 224, 255}, 13);
+        drawText(actionLabel(i, lang), KeyMapUiState::kPanelX + 28, y + 4,
+                 selectedRow ? white : SDL_Color{200, 212, 224, 255}, 13);
 
-        for (int col = 0; col < 2; ++col) {
-            const int cx = col == 0 ? KeyMapUiState::kKeyColX : KeyMapUiState::kPadColX;
-            const bool activeCell = selectedRow && ui.column == col;
-            const bool isCap = activeCell && ui.capturing;
-            fill(renderer, {cx, y + 1, KeyMapUiState::kColW, KeyMapUiState::kRowH - 4},
-                 isCap ? SDL_Color{132, 86, 28, 240} : activeCell ? SDL_Color{56, 98, 132, 240} : SDL_Color{32, 42, 54, 220});
-            const std::string val = isCap
-                ? (col == 0 ? "请按下键盘按键 (ESC取消)" : "请按下手柄按键/ZL/ZR...")
-                : (col == 0 ? keyBindingLabel(b) : std::string(padCodeLabel(b.pad)));
-            drawText(val.c_str(), cx + 10, y + 4, isCap ? gold : activeCell ? white : SDL_Color{185, 200, 215, 255}, 12);
-        }
+        const bool isCap = selectedRow && ui.capturing;
+        fill(renderer, {KeyMapUiState::kValColX, y + 1, KeyMapUiState::kValColW, KeyMapUiState::kRowH - 4},
+             isCap ? SDL_Color{132, 86, 28, 240} : selectedRow ? SDL_Color{56, 98, 132, 240} : SDL_Color{32, 42, 54, 220});
+        const std::string val = isCap
+            ? (activeCol == 0
+                   ? trText(lang, "请按下键盘按键 (ESC 取消)", "Press keyboard key (ESC cancels)")
+                   : trText(lang, "请按下手柄按键 / ZL / ZR...", "Press gamepad button / ZL / ZR..."))
+            : (activeCol == 0 ? keyBindingLabel(b) : std::string(padCodeLabel(b.pad)));
+        drawText(val.c_str(), KeyMapUiState::kValColX + 14, y + 4,
+                 isCap ? gold : selectedRow ? white : SDL_Color{185, 200, 215, 255}, 12);
     }
 
     const int btnClearX = KeyMapUiState::kPanelX + 24;
     const int btnResetX = KeyMapUiState::kPanelX + 210;
     const int btnCloseX = KeyMapUiState::kPanelX + 400;
     fill(renderer, {btnClearX, KeyMapUiState::kFooterY, 160, 28}, {52, 44, 48, 235});
-    drawText("清除当前 (退格/X)", btnClearX + 12, KeyMapUiState::kFooterY + 6, white, 12);
+    drawText(trText(lang, "清除绑定 (退格/X)", "Clear (Del/X)"), btnClearX + 14, KeyMapUiState::kFooterY + 6, white, 12);
 
     const bool selReset = ui.row == KeyMapUiState::kFooterRowReset;
     fill(renderer, {btnResetX, KeyMapUiState::kFooterY, 160, 28},
          selReset ? SDL_Color{76, 112, 146, 250} : SDL_Color{40, 56, 72, 235});
-    drawText("恢复默认", btnResetX + 46, KeyMapUiState::kFooterY + 6, selReset ? gold : white, 13);
+    drawText(trText(lang, "恢复默认", "Reset Defaults"), btnResetX + 38, KeyMapUiState::kFooterY + 6, selReset ? gold : white, 13);
 
     const bool selClose = ui.row == KeyMapUiState::kFooterRowClose;
     fill(renderer, {btnCloseX, KeyMapUiState::kFooterY, 160, 28},
          selClose ? SDL_Color{76, 112, 146, 250} : SDL_Color{40, 56, 72, 235});
-    drawText("保存并返回", btnCloseX + 40, KeyMapUiState::kFooterY + 6, selClose ? gold : white, 13);
+    drawText(trText(lang, "保存并返回", "Save & Back"), btnCloseX + 36, KeyMapUiState::kFooterY + 6, selClose ? gold : white, 13);
 
     if (!ui.status.empty()) {
         drawText(ui.status.c_str(), KeyMapUiState::kPanelX + 580, KeyMapUiState::kFooterY + 6, gold, 12);
     }
-    drawText("方向键/十字键: 选择   Enter/A: 绑定   退格/X: 清除   Esc/B: 返回",
+    drawText(trText(lang,
+                    "上下/摇杆: 选择   A/Enter: 修改   L/R/Tab: 切换手柄/键盘   X/退格: 清除   B/ESC: 返回",
+                    "Up/Down: Select   A/Enter: Bind   L/R/Tab: Device   X/Del: Clear   B/ESC: Back"),
              KeyMapUiState::kPanelX + 24, KeyMapUiState::kPanelY + 498, muted, 12);
 }
 
 /**
  * 关闭按键映射面板并保存配置。
- * @param saveBase 存档基址，可为空。
- * @param mapping 当前映射表。
- * @param ui 面板交互状态。
- * @param entryOverlay 入口界面浮层状态。
  */
 void closeKeyMapOverlay(const char* saveBase, const InputMapping& mapping,
                         KeyMapUiState& ui, EntryOverlay& entryOverlay) {
@@ -2543,40 +2638,34 @@ void closeKeyMapOverlay(const char* saveBase, const InputMapping& mapping,
 
 /**
  * 恢复默认按键映射并持久化保存。
- * @param saveBase 存档基址，可为空。
- * @param mapping 当前映射表。
- * @param ui 面板交互状态。
  */
-void commitKeyMapReset(const char* saveBase, InputMapping& mapping, KeyMapUiState& ui) {
+void commitKeyMapReset(const char* saveBase, InputMapping& mapping, KeyMapUiState& ui, AppLanguage lang) {
     mapping.resetDefaults();
     if (saveBase) { saveKeymap(saveBase, mapping); }
     ui.capturing = false;
-    ui.status = "已恢复默认";
+    ui.status = trText(lang, "已恢复默认", "Defaults restored");
 }
 
 /**
  * 清除当前选中单元格的键盘或手柄绑定并保存。
- * @param saveBase 存档基址，可为空。
- * @param mapping 当前映射表。
- * @param ui 面板交互状态。
  */
-void clearCurrentKeyMapCell(const char* saveBase, InputMapping& mapping, KeyMapUiState& ui) {
+void clearCurrentKeyMapCell(const char* saveBase, InputMapping& mapping, KeyMapUiState& ui, AppLanguage lang) {
     if (ui.row < 0 || ui.row >= InputMapping::kActionCount) { return; }
     const BindAction action = actionMetaTable()[size_t(ui.row)].action;
-    if (ui.column == 0) { mapping.clearKey(action); }
+    if (!ui.showGamepad) { mapping.clearKey(action); }
     else { mapping.clearPad(action); }
     if (saveBase) { saveKeymap(saveBase, mapping); }
-    ui.status = "已清除绑定";
+    ui.status = trText(lang, "已清除绑定", "Binding cleared");
 }
 
 /**
- * 打开按键映射设置面板并同步模拟扳机基态以防误触发。
- * @param controller 当前打开的手柄，可为空。
- * @param ui 面板交互状态。
+ * 打开按键映射设置面板；按当前活跃输入方式自动切换到手柄或键盘页，并同步扳机状态。
  */
-void openKeyMapOverlay(SDL_GameController* controller, KeyMapUiState& ui) {
+void openKeyMapOverlay(SDL_GameController* controller, KeyMapUiState& ui, bool preferGamepad) {
     ui = {};
     ui.open = true;
+    ui.showGamepad = preferGamepad;
+    ui.column = preferGamepad ? 1 : 0;
     if (controller) {
         ui.prevZl = SDL_GameControllerGetAxis(controller, SDL_CONTROLLER_AXIS_TRIGGERLEFT) > 16000;
         ui.prevZr = SDL_GameControllerGetAxis(controller, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 16000;
@@ -2585,23 +2674,22 @@ void openKeyMapOverlay(SDL_GameController* controller, KeyMapUiState& ui) {
 
 /**
  * 处理按键映射面板激活或确认当前选中项。
- * @param controller 当前手柄，可为空。
- * @param saveBase 存档基址，可为空。
- * @param mapping 当前映射表。
- * @param ui 面板交互状态。
- * @param entryOverlay 入口浮层状态。
  */
 void activateKeyMapSelection(SDL_GameController* controller, const char* saveBase,
-                             InputMapping& mapping, KeyMapUiState& ui, EntryOverlay& entryOverlay) {
+                             InputMapping& mapping, KeyMapUiState& ui, EntryOverlay& entryOverlay,
+                             AppLanguage lang) {
+    ui.column = ui.showGamepad ? 1 : 0;
     if (ui.row < InputMapping::kActionCount) {
         ui.capturing = true;
-        ui.status = ui.column == 0 ? "等待键盘按键..." : "等待手柄按键...";
+        ui.status = ui.showGamepad
+            ? trText(lang, "等待手柄按键...", "Waiting pad input...")
+            : trText(lang, "等待键盘按键...", "Waiting key input...");
         if (controller) {
             ui.prevZl = SDL_GameControllerGetAxis(controller, SDL_CONTROLLER_AXIS_TRIGGERLEFT) > 16000;
             ui.prevZr = SDL_GameControllerGetAxis(controller, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 16000;
         }
     } else if (ui.row == KeyMapUiState::kFooterRowReset) {
-        commitKeyMapReset(saveBase, mapping, ui);
+        commitKeyMapReset(saveBase, mapping, ui, lang);
     } else {
         closeKeyMapOverlay(saveBase, mapping, ui, entryOverlay);
     }
@@ -2611,18 +2699,19 @@ void activateKeyMapSelection(SDL_GameController* controller, const char* saveBas
  * 处理按键映射面板中的键盘按下事件。
  */
 void handleKeyMapKeyDown(int scancode, SDL_GameController* controller, const char* saveBase,
-                         InputMapping& mapping, KeyMapUiState& ui, EntryOverlay& entryOverlay) {
+                         InputMapping& mapping, KeyMapUiState& ui, EntryOverlay& entryOverlay,
+                         AppLanguage lang) {
     if (ui.capturing) {
         if (scancode == SDL_SCANCODE_ESCAPE) {
             ui.capturing = false;
-            ui.status = "已取消";
+            ui.status = trText(lang, "已取消", "Cancelled");
             return;
         }
-        if (ui.column == 0 && scancode > 0 && scancode < SDL_NUM_SCANCODES) {
+        if (!ui.showGamepad && scancode > 0 && scancode < SDL_NUM_SCANCODES) {
             mapping.bindKey(actionMetaTable()[size_t(ui.row)].action, scancode);
             if (saveBase) { saveKeymap(saveBase, mapping); }
             ui.capturing = false;
-            ui.status = "已保存键盘绑定";
+            ui.status = trText(lang, "已保存键盘绑定", "Key bound");
         }
         return;
     }
@@ -2630,15 +2719,16 @@ void handleKeyMapKeyDown(int scancode, SDL_GameController* controller, const cha
         ui.row = (ui.row + KeyMapUiState::kTotalRows - 1) % KeyMapUiState::kTotalRows;
     } else if (scancode == SDL_SCANCODE_DOWN || scancode == SDL_SCANCODE_S) {
         ui.row = (ui.row + 1) % KeyMapUiState::kTotalRows;
-    } else if ((scancode == SDL_SCANCODE_LEFT || scancode == SDL_SCANCODE_A ||
-                scancode == SDL_SCANCODE_RIGHT || scancode == SDL_SCANCODE_D) &&
-               ui.row < InputMapping::kActionCount) {
-        ui.column ^= 1;
+    } else if (scancode == SDL_SCANCODE_LEFT || scancode == SDL_SCANCODE_A ||
+               scancode == SDL_SCANCODE_RIGHT || scancode == SDL_SCANCODE_D ||
+               scancode == SDL_SCANCODE_TAB) {
+        ui.showGamepad = !ui.showGamepad;
+        ui.column = ui.showGamepad ? 1 : 0;
     } else if (scancode == SDL_SCANCODE_BACKSPACE || scancode == SDL_SCANCODE_DELETE) {
-        clearCurrentKeyMapCell(saveBase, mapping, ui);
+        clearCurrentKeyMapCell(saveBase, mapping, ui, lang);
     } else if (scancode == SDL_SCANCODE_RETURN || scancode == SDL_SCANCODE_SPACE) {
-        activateKeyMapSelection(controller, saveBase, mapping, ui, entryOverlay);
-    } else if (scancode == SDL_SCANCODE_ESCAPE || scancode == SDL_SCANCODE_TAB) {
+        activateKeyMapSelection(controller, saveBase, mapping, ui, entryOverlay, lang);
+    } else if (scancode == SDL_SCANCODE_ESCAPE) {
         closeKeyMapOverlay(saveBase, mapping, ui, entryOverlay);
     }
 }
@@ -2647,18 +2737,19 @@ void handleKeyMapKeyDown(int scancode, SDL_GameController* controller, const cha
  * 处理按键映射面板中的手柄键码事件（含 ZL/ZR 扳机）。
  */
 void handleKeyMapPadCode(int code, SDL_GameController* controller, const char* saveBase,
-                         InputMapping& mapping, KeyMapUiState& ui, EntryOverlay& entryOverlay) {
+                         InputMapping& mapping, KeyMapUiState& ui, EntryOverlay& entryOverlay,
+                         AppLanguage lang) {
     if (ui.capturing) {
-        if (ui.column == 0 && code == SDL_CONTROLLER_BUTTON_B) {
+        if (!ui.showGamepad && code == SDL_CONTROLLER_BUTTON_B) {
             ui.capturing = false;
-            ui.status = "已取消";
+            ui.status = trText(lang, "已取消", "Cancelled");
             return;
         }
-        if (ui.column == 1 && isValidPadCode(code)) {
+        if (ui.showGamepad && isValidPadCode(code)) {
             mapping.bindPad(actionMetaTable()[size_t(ui.row)].action, code);
             if (saveBase) { saveKeymap(saveBase, mapping); }
             ui.capturing = false;
-            ui.status = "已保存手柄绑定";
+            ui.status = trText(lang, "已保存手柄绑定", "Pad bound");
         }
         return;
     }
@@ -2666,13 +2757,14 @@ void handleKeyMapPadCode(int code, SDL_GameController* controller, const char* s
         ui.row = (ui.row + KeyMapUiState::kTotalRows - 1) % KeyMapUiState::kTotalRows;
     } else if (code == SDL_CONTROLLER_BUTTON_DPAD_DOWN) {
         ui.row = (ui.row + 1) % KeyMapUiState::kTotalRows;
-    } else if ((code == SDL_CONTROLLER_BUTTON_DPAD_LEFT || code == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) &&
-               ui.row < InputMapping::kActionCount) {
-        ui.column ^= 1;
+    } else if (code == SDL_CONTROLLER_BUTTON_DPAD_LEFT || code == SDL_CONTROLLER_BUTTON_DPAD_RIGHT ||
+               code == SDL_CONTROLLER_BUTTON_LEFTSHOULDER || code == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) {
+        ui.showGamepad = !ui.showGamepad;
+        ui.column = ui.showGamepad ? 1 : 0;
     } else if (code == SDL_CONTROLLER_BUTTON_X) {
-        clearCurrentKeyMapCell(saveBase, mapping, ui);
+        clearCurrentKeyMapCell(saveBase, mapping, ui, lang);
     } else if (code == SDL_CONTROLLER_BUTTON_A) {
-        activateKeyMapSelection(controller, saveBase, mapping, ui, entryOverlay);
+        activateKeyMapSelection(controller, saveBase, mapping, ui, entryOverlay, lang);
     } else if (code == SDL_CONTROLLER_BUTTON_B || code == SDL_CONTROLLER_BUTTON_START ||
                code == SDL_CONTROLLER_BUTTON_BACK) {
         closeKeyMapOverlay(saveBase, mapping, ui, entryOverlay);
@@ -2680,21 +2772,30 @@ void handleKeyMapPadCode(int code, SDL_GameController* controller, const char* s
 }
 
 /**
- * 处理按键映射面板的鼠标点击。
+ * 处理按键映射面板的鼠标与触屏点击。
  */
 void handleKeyMapMouseDown(float x, float y, SDL_GameController* controller, const char* saveBase,
-                           InputMapping& mapping, KeyMapUiState& ui, EntryOverlay& entryOverlay) {
+                           InputMapping& mapping, KeyMapUiState& ui, EntryOverlay& entryOverlay,
+                           AppLanguage lang) {
+    if (y >= KeyMapUiState::kTabY && y < KeyMapUiState::kTabY + KeyMapUiState::kTabH) {
+        if (x >= KeyMapUiState::kTabPadX && x < KeyMapUiState::kTabPadX + KeyMapUiState::kTabW) {
+            ui.showGamepad = true; ui.column = 1; ui.capturing = false; return;
+        }
+        if (x >= KeyMapUiState::kTabKeyX && x < KeyMapUiState::kTabKeyX + KeyMapUiState::kTabW) {
+            ui.showGamepad = false; ui.column = 0; ui.capturing = false; return;
+        }
+    }
     if (y >= KeyMapUiState::kFooterY && y < KeyMapUiState::kFooterY + 28) {
         const int btnClearX = KeyMapUiState::kPanelX + 24;
         const int btnResetX = KeyMapUiState::kPanelX + 210;
         const int btnCloseX = KeyMapUiState::kPanelX + 400;
         if (x >= btnClearX && x < btnClearX + 160) {
-            clearCurrentKeyMapCell(saveBase, mapping, ui);
+            clearCurrentKeyMapCell(saveBase, mapping, ui, lang);
             return;
         }
         if (x >= btnResetX && x < btnResetX + 160) {
             ui.row = KeyMapUiState::kFooterRowReset;
-            commitKeyMapReset(saveBase, mapping, ui);
+            commitKeyMapReset(saveBase, mapping, ui, lang);
             return;
         }
         if (x >= btnCloseX && x < btnCloseX + 160) {
@@ -2705,14 +2806,9 @@ void handleKeyMapMouseDown(float x, float y, SDL_GameController* controller, con
     }
     if (y >= KeyMapUiState::kRowTop && y < KeyMapUiState::kRowTop + InputMapping::kActionCount * KeyMapUiState::kRowH) {
         const int row = int(y - KeyMapUiState::kRowTop) / KeyMapUiState::kRowH;
-        if (x >= KeyMapUiState::kKeyColX && x < KeyMapUiState::kKeyColX + KeyMapUiState::kColW) {
-            ui.row = row; ui.column = 0;
-            activateKeyMapSelection(controller, saveBase, mapping, ui, entryOverlay);
-            return;
-        }
-        if (x >= KeyMapUiState::kPadColX && x < KeyMapUiState::kPadColX + KeyMapUiState::kColW) {
-            ui.row = row; ui.column = 1;
-            activateKeyMapSelection(controller, saveBase, mapping, ui, entryOverlay);
+        if (x >= KeyMapUiState::kValColX && x < KeyMapUiState::kValColX + KeyMapUiState::kValColW) {
+            ui.row = row;
+            activateKeyMapSelection(controller, saveBase, mapping, ui, entryOverlay, lang);
             return;
         }
         if (x >= KeyMapUiState::kPanelX + 20 && x < KeyMapUiState::kPanelX + KeyMapUiState::kPanelW - 20) {
@@ -2726,6 +2822,311 @@ void handleKeyMapMouseDown(float x, float y, SDL_GameController* controller, con
         closeKeyMapOverlay(saveBase, mapping, ui, entryOverlay);
     }
 }
+
+/**
+ * + 键呼出的全局系统设置面板状态（支持语言、设备自适应按键、多账号存档、声音与返回主菜单）。
+ */
+struct SettingsUiState {
+    static constexpr int kPanelX = 140;
+    static constexpr int kPanelY = 58;
+    static constexpr int kPanelW = 680;
+    static constexpr int kPanelH = 484;
+    static constexpr int kRowTop = kPanelY + 96;
+    static constexpr int kRowH = 44;
+    static constexpr int kRowX = kPanelX + 26;
+    static constexpr int kRowW = kPanelW - 52;
+
+    bool open = false;
+    int row = 0;
+    bool openedFromPlay = false;
+    std::string status;
+
+    static int totalRows(AppScene scene) { return scene == AppScene::Play ? 7 : 5; }
+};
+
+/**
+ * 绘制系统设置页面（语言默认中文、手柄/键盘自适应提示、多账号 SD 存档入口）。
+ */
+void drawSettingsOverlay(SDL_Renderer* renderer, const SettingsUiState& ui, const SettingsConfig& settings,
+                         const SaveRepository& repo, AppScene scene, bool gamepadMode,
+                         bool mutedAudio, const Font& font) {
+    if (!ui.open) { return; }
+    const AppLanguage lang = settings.language;
+    fill(renderer, {0, 0, kStageWidth, kStageHeight}, {8, 12, 18, 175});
+    fill(renderer, {SettingsUiState::kPanelX, SettingsUiState::kPanelY,
+                    SettingsUiState::kPanelW, SettingsUiState::kPanelH},
+         {24, 28, 38, 248});
+    color(renderer, {194, 140, 68, 255});
+    const SDL_Rect border{SettingsUiState::kPanelX, SettingsUiState::kPanelY,
+                          SettingsUiState::kPanelW, SettingsUiState::kPanelH};
+    SDL_RenderDrawRect(renderer, &border);
+
+    auto drawText = [&](const char* str, int x, int y, SDL_Color tint, int px) {
+        if (font.ready()) { font.draw(renderer, str, x, y, tint, px); }
+        else { text(renderer, x, y + 2, str, 1, tint); }
+    };
+
+    const char* devName = gamepadMode ? trText(lang, "手柄模式", "Gamepad")
+                                      : trText(lang, "键盘模式", "Keyboard");
+    const std::string header = std::string(trText(lang, "游戏设置  (+ 呼出)  ·  当前输入: ",
+                                                  "Settings (+)  ·  Input: ")) + devName;
+    drawText(header.c_str(), SettingsUiState::kPanelX + 26, SettingsUiState::kPanelY + 18, gold, 18);
+
+    const auto& tbl = repo.table();
+    const auto* activeAcc = tbl.findAccount(tbl.activeAccountId);
+    const auto* activeSlot = tbl.findSlot(tbl.activeAccountId, tbl.activeSlotId);
+    const std::string accLine = std::string(trText(lang, "当前账号: ", "Account: ")) +
+        (activeAcc ? activeAcc->displayName : tbl.activeAccountId) + " / " +
+        (activeSlot ? activeSlot->label : tbl.activeSlotId) + "  [" + repo.activeRelativePath() + "]";
+    drawText(accLine.c_str(), SettingsUiState::kPanelX + 26, SettingsUiState::kPanelY + 54,
+             SDL_Color{185, 205, 224, 255}, 13);
+    fill(renderer, {SettingsUiState::kPanelX + 24, SettingsUiState::kPanelY + 82,
+                    SettingsUiState::kPanelW - 48, 1}, {82, 102, 124, 255});
+
+    const int count = SettingsUiState::totalRows(scene);
+    for (int i = 0; i < count; ++i) {
+        const int y = SettingsUiState::kRowTop + i * SettingsUiState::kRowH;
+        const bool selected = ui.row == i;
+        fill(renderer, {SettingsUiState::kRowX, y, SettingsUiState::kRowW, SettingsUiState::kRowH - 6},
+             selected ? SDL_Color{56, 86, 118, 240} : SDL_Color{34, 42, 54, 225});
+        const char* leftLabel = "";
+        std::string rightValue;
+        if (i == 0) {
+            leftLabel = trText(lang, "界面语言 / Language", "Language");
+            rightValue = lang == AppLanguage::ZhCn ? "< 简体中文 >" : "< English >";
+        } else if (i == 1) {
+            leftLabel = gamepadMode ? trText(lang, "手柄按键设置", "Gamepad Controls")
+                                    : trText(lang, "键盘按键设置", "Keyboard Controls");
+            rightValue = gamepadMode ? trText(lang, "点击/按 A 编辑手柄键位 >", "Edit Gamepad >")
+                                     : trText(lang, "点击/按 A 编辑键盘键位 >", "Edit Keyboard >");
+        } else if (i == 2) {
+            leftLabel = trText(lang, "多账号与存档管理 (SD卡/压缩)", "Accounts & Compressed Saves");
+            rightValue = std::to_string(tbl.accounts.size()) +
+                         trText(lang, " 账号 · accounts.map >", " accts · Manage >");
+        } else if (i == 3) {
+            leftLabel = trText(lang, "游戏音效与音乐", "Audio");
+            rightValue = mutedAudio ? trText(lang, "< 静音 >", "< Muted >")
+                                    : trText(lang, "< 开启 >", "< On >");
+        } else if (scene == AppScene::Play && i == 4) {
+            leftLabel = trText(lang, "继续当前冒险", "Resume Game");
+            rightValue = trText(lang, "返回游戏", "Resume");
+        } else if (scene == AppScene::Play && i == 5) {
+            leftLabel = trText(lang, "保存并返回主菜单", "Save & Return to Title");
+            rightValue = trText(lang, "写入 SD 卡压缩存档", "Save to SD & Exit");
+        } else {
+            leftLabel = trText(lang, "关闭设置", "Close Settings");
+            rightValue = "+ / B / ESC";
+        }
+        drawText(leftLabel, SettingsUiState::kRowX + 16, y + 10, selected ? white : SDL_Color{210, 220, 232, 255}, 15);
+        drawText(rightValue.c_str(), SettingsUiState::kRowX + 350, y + 11, selected ? gold : SDL_Color{164, 186, 208, 255}, 13);
+    }
+
+    if (!ui.status.empty()) {
+        drawText(ui.status.c_str(), SettingsUiState::kPanelX + 26, SettingsUiState::kPanelY + 422, gold, 13);
+    }
+    drawText(trText(lang,
+                    "十字键/摇杆: 选择   A/Enter/点击: 确认或切换   + / B / ESC: 返回",
+                    "D-Pad/Stick: Select   A/Enter/Tap: Apply   + / B / ESC: Close"),
+             SettingsUiState::kPanelX + 26, SettingsUiState::kPanelY + 452, muted, 12);
+}
+
+/**
+ * 多账号与压缩 SD 存档管理面板状态（从设置页进入，读写 accounts.map 与 HRLZ *.hrz）。
+ */
+struct SaveAccountUiState {
+    static constexpr int kPanelX = 70;
+    static constexpr int kPanelY = 40;
+    static constexpr int kPanelW = 820;
+    static constexpr int kPanelH = 520;
+    static constexpr int kAccX = kPanelX + 20;
+    static constexpr int kAccY = kPanelY + 86;
+    static constexpr int kAccW = 280;
+    static constexpr int kSlotX = kPanelX + 314;
+    static constexpr int kSlotY = kPanelY + 86;
+    static constexpr int kSlotW = 486;
+    static constexpr int kListH = 310;
+    static constexpr int kRowH = 42;
+    static constexpr int kBtnY = kPanelY + 422;
+    static constexpr int kBtnH = 32;
+    static constexpr int kBtnCount = 6;
+
+    bool open = false;
+    int pane = 1;      // 0=账号列表, 1=存档槽位列表, 2=底部操作栏
+    int accCursor = 0;
+    int slotCursor = 0;
+    int btnCursor = 0;
+    std::string status;
+};
+
+inline SDL_Rect saveAccButtonRect(int idx) {
+    static constexpr int kGap = 8;
+    const int totalW = SaveAccountUiState::kPanelW - 40;
+    const int btnW = (totalW - kGap * (SaveAccountUiState::kBtnCount - 1)) / SaveAccountUiState::kBtnCount;
+    return {SaveAccountUiState::kPanelX + 20 + idx * (btnW + kGap), SaveAccountUiState::kBtnY, btnW, SaveAccountUiState::kBtnH};
+}
+
+/**
+ * 绘制多账号与压缩存档管理器界面（含 SD 卡目录、映射表路径、HRLZ 压缩率对比）。
+ */
+void drawSaveAccountOverlay(SDL_Renderer* renderer, SaveAccountUiState& ui, const SaveRepository& repo,
+                            AppLanguage lang, bool canSaveLive, const Font& font) {
+    if (!ui.open) { return; }
+    const auto& tbl = repo.table();
+    if (!tbl.accounts.empty()) {
+        ui.accCursor = std::clamp(ui.accCursor, 0, int(tbl.accounts.size()) - 1);
+        const auto& acc = tbl.accounts[size_t(ui.accCursor)];
+        if (!acc.slots.empty()) {
+            ui.slotCursor = std::clamp(ui.slotCursor, 0, int(acc.slots.size()) - 1);
+        } else {
+            ui.slotCursor = 0;
+        }
+    }
+
+    fill(renderer, {0, 0, kStageWidth, kStageHeight}, {6, 10, 16, 185});
+    fill(renderer, {SaveAccountUiState::kPanelX, SaveAccountUiState::kPanelY,
+                    SaveAccountUiState::kPanelW, SaveAccountUiState::kPanelH},
+         {20, 26, 36, 250});
+    color(renderer, {194, 140, 68, 255});
+    const SDL_Rect border{SaveAccountUiState::kPanelX, SaveAccountUiState::kPanelY,
+                          SaveAccountUiState::kPanelW, SaveAccountUiState::kPanelH};
+    SDL_RenderDrawRect(renderer, &border);
+
+    auto drawText = [&](const char* str, int x, int y, SDL_Color tint, int px) {
+        if (font.ready()) { font.draw(renderer, str, x, y, tint, px); }
+        else { text(renderer, x, y + 2, str, 1, tint); }
+    };
+
+    drawText(trText(lang, "多账号存档管理 (SD卡目录 · accounts.map 映射表 · HRLZ 压缩)",
+                    "Multi-Account Saves (SD Dir · accounts.map · HRLZ Compressed)"),
+             SaveAccountUiState::kPanelX + 20, SaveAccountUiState::kPanelY + 14, gold, 16);
+
+    const std::string pathBanner = std::string(trText(lang, "存档根目录: ", "Save Root: ")) +
+        (repo.rootDir().empty() ? trText(lang, "(未挂载存档路径)", "(No save root)") : repo.rootDir() + "/accounts.map");
+    drawText(pathBanner.c_str(), SaveAccountUiState::kPanelX + 20, SaveAccountUiState::kPanelY + 44,
+             SDL_Color{168, 198, 224, 255}, 12);
+
+    // 左侧：账号映射列表
+    fill(renderer, {SaveAccountUiState::kAccX, SaveAccountUiState::kAccY,
+                    SaveAccountUiState::kAccW, SaveAccountUiState::kListH},
+         {14, 20, 28, 235});
+    drawText(trText(lang, "账号目录映射", "Accounts"), SaveAccountUiState::kAccX + 10, SaveAccountUiState::kAccY - 20,
+             ui.pane == 0 ? gold : muted, 13);
+
+    const int visibleRows = SaveAccountUiState::kListH / SaveAccountUiState::kRowH;
+    const int accFirst = std::max(0, ui.accCursor - visibleRows + 1);
+    for (int i = accFirst; i < int(tbl.accounts.size()) && i < accFirst + visibleRows; ++i) {
+        const auto& acc = tbl.accounts[size_t(i)];
+        const int y = SaveAccountUiState::kAccY + 6 + (i - accFirst) * SaveAccountUiState::kRowH;
+        const bool sel = (i == ui.accCursor);
+        const bool active = (acc.accountId == tbl.activeAccountId);
+        fill(renderer, {SaveAccountUiState::kAccX + 6, y, SaveAccountUiState::kAccW - 12, SaveAccountUiState::kRowH - 6},
+             sel && ui.pane == 0 ? SDL_Color{62, 102, 140, 240}
+                                 : sel ? SDL_Color{40, 62, 86, 225} : SDL_Color{24, 32, 42, 220});
+        const std::string rowTitle = std::string(active ? "[*] " : "") + acc.displayName;
+        const std::string rowSub = acc.dirName + "  (" + std::to_string(acc.slots.size()) +
+                                   trText(lang, " 存档)", " slots)");
+        drawText(rowTitle.c_str(), SaveAccountUiState::kAccX + 12, y + 3, active ? gold : white, 13);
+        drawText(rowSub.c_str(), SaveAccountUiState::kAccX + 12, y + 20, muted, 11);
+    }
+
+    // 右侧：当前选中账号的压缩存档槽位
+    fill(renderer, {SaveAccountUiState::kSlotX, SaveAccountUiState::kSlotY,
+                    SaveAccountUiState::kSlotW, SaveAccountUiState::kListH},
+         {14, 20, 28, 235});
+    drawText(trText(lang, "账号存档槽位 (HRLZ 压缩文件映射)", "Account Save Slots (HRLZ)"),
+             SaveAccountUiState::kSlotX + 10, SaveAccountUiState::kSlotY - 20,
+             ui.pane == 1 ? gold : muted, 13);
+
+    if (!tbl.accounts.empty()) {
+        const auto& acc = tbl.accounts[size_t(ui.accCursor)];
+        const int slotFirst = std::max(0, ui.slotCursor - visibleRows + 1);
+        for (int i = slotFirst; i < int(acc.slots.size()) && i < slotFirst + visibleRows; ++i) {
+            const auto& slot = acc.slots[size_t(i)];
+            const int y = SaveAccountUiState::kSlotY + 6 + (i - slotFirst) * SaveAccountUiState::kRowH;
+            const bool sel = (i == ui.slotCursor);
+            const bool active = (acc.accountId == tbl.activeAccountId && slot.slotId == tbl.activeSlotId);
+            fill(renderer, {SaveAccountUiState::kSlotX + 6, y, SaveAccountUiState::kSlotW - 12, SaveAccountUiState::kRowH - 6},
+                 sel && ui.pane == 1 ? SDL_Color{62, 102, 140, 240}
+                                     : sel ? SDL_Color{40, 62, 86, 225} : SDL_Color{24, 32, 42, 220});
+            const std::string headLine = std::string(active ? "[当前] " : "") + slot.label + "  ->  " + slot.relPath;
+            std::ostringstream detail;
+            if (slot.hasData) {
+                detail << (slot.mage ? trText(lang, "法师", "Mage") : trText(lang, "战士", "Warrior"))
+                       << " Lv" << slot.level
+                       << (slot.cleared ? trText(lang, " [通关]", " [Cleared]") : "")
+                       << " | " << (slot.codec == SaveCodec::Lzss ? "HRLZ" : "RAW")
+                       << ' ' << slot.rawBytes << "B->" << slot.packedBytes << "B (" << slot.ratioPercent() << "%)";
+            } else {
+                detail << trText(lang, "空存档槽位 (切换后可新建角色)", "Empty Slot (Ready for New Game)");
+            }
+            drawText(headLine.c_str(), SaveAccountUiState::kSlotX + 12, y + 3, active ? gold : white, 13);
+            drawText(detail.str().c_str(), SaveAccountUiState::kSlotX + 12, y + 20,
+                     slot.hasData ? SDL_Color{156, 212, 168, 255} : muted, 11);
+        }
+    }
+
+    const std::array<const char*, SaveAccountUiState::kBtnCount> btnLabels = {{
+        trText(lang, "切换 / 读取", "Load / Switch"),
+        trText(lang, "压缩保存至此", "Save Here"),
+        trText(lang, "+ 新建账号", "+ Account"),
+        trText(lang, "+ 新建槽位", "+ Slot"),
+        trText(lang, "改名 (Y)", "Rename (Y)"),
+        trText(lang, "删除 / 返回", "Delete")
+    }};
+    for (int i = 0; i < SaveAccountUiState::kBtnCount; ++i) {
+        const SDL_Rect r = saveAccButtonRect(i);
+        const bool sel = (ui.pane == 2 && ui.btnCursor == i);
+        const bool dim = (i == 1 && !canSaveLive);
+        fill(renderer, {r.x, r.y, r.w, r.h}, sel ? SDL_Color{76, 114, 152, 250}
+                              : dim ? SDL_Color{32, 36, 44, 210} : SDL_Color{42, 58, 76, 235});
+        drawText(btnLabels[size_t(i)], r.x + 12, r.y + 8, dim ? muted : sel ? gold : white, 12);
+    }
+
+    if (!ui.status.empty()) {
+        drawText(ui.status.c_str(), SaveAccountUiState::kPanelX + 20, SaveAccountUiState::kPanelY + 464, gold, 13);
+    }
+    drawText(trText(lang,
+                    "L/R 或 左右: 切换账号/槽位/按钮区   A/Enter: 确认   X: 快速保存   Y: 账号改名   B/ESC: 返回设置",
+                    "L/R/LR: Focus   A/Enter: Action   X: Quick Save   Y: Rename   B/ESC: Back"),
+             SaveAccountUiState::kPanelX + 20, SaveAccountUiState::kPanelY + 492, muted, 12);
+}
+
+/**
+ * 将触摸屏归一化坐标转换为舞台逻辑坐标（960x600）。
+ * @param renderer 目标渲染器。
+ * @param window 目标窗口，可为空。
+ * @param nx 归一化横坐标 [0, 1]。
+ * @param ny 归一化纵坐标 [0, 1]。
+ * @param lx 输出逻辑横坐标。
+ * @param ly 输出逻辑纵坐标。
+ */
+void fingerToLogical(SDL_Renderer* renderer, SDL_Window* window, float nx, float ny, float& lx, float& ly) {
+    int ww = kStageWidth, wh = kStageHeight;
+    if (window) { SDL_GetWindowSize(window, &ww, &wh); }
+    SDL_RenderWindowToLogical(renderer, int(nx * float(ww)), int(ny * float(wh)), &lx, &ly);
+}
+
+/**
+ * 左摇杆菜单步进器：仅在菜单或面板打开时把摇杆推杆转为方向边沿。
+ */
+struct PadStickNav {
+    int lastX = 0;
+    int lastY = 0;
+    void poll(SDL_GameController* controller, int& stepX, int& stepY) {
+        stepX = 0;
+        stepY = 0;
+        if (!controller) { lastX = lastY = 0; return; }
+        const int ax = SDL_GameControllerGetAxis(controller, SDL_CONTROLLER_AXIS_LEFTX);
+        const int ay = SDL_GameControllerGetAxis(controller, SDL_CONTROLLER_AXIS_LEFTY);
+        const int dx = ax > 18000 ? 1 : ax < -18000 ? -1 : 0;
+        const int dy = ay > 18000 ? 1 : ay < -18000 ? -1 : 0;
+        if (dx != 0 && dx != lastX) { stepX = dx; }
+        if (dy != 0 && dy != lastY) { stepY = dy; }
+        lastX = dx;
+        lastY = dy;
+    }
+    void reset() { lastX = lastY = 0; }
+};
 
 struct Input {
     bool jump = false, attack = false, left = false, right = false;
@@ -3101,6 +3502,8 @@ int main(int argc, char** argv) {
     if (playerSaveError) { std::fprintf(stderr, "Cannot read player save slots; refusing to overwrite them\n"); }
     InputMapping keymap;
     if (saveBase) { loadKeymap(saveBase, keymap); }
+    SettingsConfig settings;
+    if (saveBase) { loadSettings(saveBase, settings); }
     // gameActorDate.mapArray: a save written before map unlocking has none, so
     // rebuild the two implemented maps from its cleared flag.
     std::vector<int> unlockedMaps = playerSave.maps.empty() ? defaultMaps(playerSave.level1Cleared) : playerSave.maps;
@@ -3197,7 +3600,27 @@ int main(int argc, char** argv) {
         }
     }
     if (!host::initialize()) { std::fprintf(stderr, "Platform init failed\n"); return 1; }
+    // 初始化多账号 SD 卡压缩存档仓库与映射表（accounts.map），并迁移旧单槽位存档。
+    SaveRepository saveRepo(SaveRepository::rootDirForSaveBase(saveBase),
+                            host::ensureDirTree, host::commitStorage);
+    if (!saveRepo.rootDir().empty() && saveRepo.initialize(saveBase)) {
+        SaveGame activeLoaded;
+        const SaveRead activeRead = saveRepo.loadActive(activeLoaded);
+        if (activeRead == SaveRead::Valid) {
+            playerSave = std::move(activeLoaded);
+            playerSaveError = false;
+        } else if (activeRead == SaveRead::Invalid) {
+            playerSaveError = true;
+        } else if (saveRepo.table().accounts.size() > 1 ||
+                   saveRepo.table().activeSlotId != "slot_01") {
+            playerSave = {};
+            playerSaveError = false;
+        }
+        unlockedMaps = playerSave.maps.empty() ? defaultMaps(playerSave.level1Cleared) : playerSave.maps;
+        for (int id : debugUnlockMaps) { if (!hasMapId(unlockedMaps, id)) { unlockedMaps.push_back(id); } }
+    }
     host::log("初始化 SDL 视频与手柄");
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
     SDL_SetMainReady();
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS) != 0) {
         std::fprintf(stderr, "SDL init: %s\n", SDL_GetError()); host::log("SDL 初始化失败"); ResourceStore::instance().closePack(); host::shutdown(); return 1;
@@ -3478,10 +3901,20 @@ int main(int argc, char** argv) {
     bool running = true;
     PauseState pause;
     KeyMapUiState keyMapUi;
+    SettingsUiState settingsUi;
+    SaveAccountUiState saveAccUi;
     BagState bag;
     PetPanelState petPanel;
     GameOverState gameOver;
     TipBannerState petTip;
+#ifdef __SWITCH__
+    bool gamepadMode = true;
+#else
+    bool gamepadMode = false;
+#endif
+    int roleCursor = 4;
+    int mapCursor = 0;
+    PadStickNav stickNav;
     pause.focused = smokeFrames || (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS);
     FILE* inputLog = inputLogPath ? std::fopen(inputLogPath, "w") : nullptr;
     if (inputLogPath && !inputLog) { std::perror("input log"); }
@@ -3514,7 +3947,13 @@ int main(int argc, char** argv) {
         out.maps = unlockedMaps;
         out.female = role.female();
         out.appearance = role.appearance();
-        if (!saveSaveGame(saveBase, out)) {
+        bool saved = false;
+        if (!saveRepo.rootDir().empty()) {
+            saved = saveRepo.saveActive(out, "", nullptr);
+        } else {
+            saved = saveSaveGame(saveBase, out);
+        }
+        if (!saved) {
             playerSaveError = true;
             std::fprintf(stderr, "Failed to save player state\n");
         } else {
@@ -3583,6 +4022,7 @@ int main(int argc, char** argv) {
             return false;
         }
         appScene = AppScene::RoleSelect;
+        roleCursor = 4;
         previewMotion = RolePreviewMotion{};
 #ifndef __SWITCH__
         SDL_StartTextInput();
@@ -3632,7 +4072,7 @@ int main(int argc, char** argv) {
         if (command == EntryCommand::Continue && pageBefore == EntryPage::Single) { continueGame(); return; }
         if (command == EntryCommand::Settings) {
             entryOverlay = EntryOverlay::KeyMap;
-            openKeyMapOverlay(controller, keyMapUi);
+            openKeyMapOverlay(controller, keyMapUi, gamepadMode);
             return;
         }
         if ((command == EntryCommand::Help || command == EntryCommand::Maker) && entryAssets.overlaysReady) {
@@ -3729,6 +4169,22 @@ int main(int argc, char** argv) {
         } else { std::fprintf(stderr, "Unable to enter level %d: %s\n", levelId, error.c_str()); }
         if (image) { SDL_FreeSurface(image); }
         return entered;
+    };
+    const auto collectPlayableUnlockedMaps = [&]() {
+        std::vector<int> list;
+        for (int id = 1; id <= kMapButtonCount; ++id) {
+            std::string l, n, f;
+            if (hasMapId(unlockedMaps, id) && levelImplemented(id) && levelAssetPaths(id, l, n, f)) {
+                list.push_back(id);
+            }
+        }
+        return list;
+    };
+    const auto currentMapSelectedId = [&]() -> int {
+        const auto list = collectPlayableUnlockedMaps();
+        if (list.empty()) { return 0; }
+        if (mapCursor < 0 || mapCursor >= int(list.size())) { mapCursor = 0; }
+        return list[std::size_t(mapCursor)];
     };
     const auto returnVillage = [&]() {
         if (!returnLevelPath || !returnBackgroundPath) { return false; }
@@ -3863,25 +4319,386 @@ int main(int argc, char** argv) {
         bag.cursor = 0;
     }
     host::log("进入主循环，显示主菜单");
+#ifndef __SWITCH__
     const auto padBoundAnywhere = [&keymap](int code) {
         for (int i = 0; i < InputMapping::kActionCount; ++i) {
             if (keymap.binding(BindAction(i)).pad == code) { return true; }
         }
         return false;
     };
+#endif
+    const auto openSettingsOverlay = [&](bool fromPlay) {
+        settingsUi = {};
+        settingsUi.open = true;
+        settingsUi.openedFromPlay = fromPlay;
+        if (fromPlay && appScene == AppScene::Play && !pause.paused()) {
+            pause.toggleManual();
+        }
+        clock.reset();
+        input.clear();
+    };
+    const auto closeSettingsOverlay = [&]() {
+        const bool resumePlay = settingsUi.openedFromPlay && appScene == AppScene::Play && pause.paused();
+        settingsUi = {};
+        if (entryOverlay == EntryOverlay::Settings) { entryOverlay = EntryOverlay::None; }
+        if (resumePlay) { pause.resume(); }
+        clock.reset();
+        input.clear();
+    };
+    const auto openSaveAccountOverlay = [&]() {
+        saveAccUi = {};
+        saveAccUi.open = true;
+        const auto& accts = saveRepo.table().accounts;
+        for (int i = 0; i < int(accts.size()); ++i) {
+            if (accts[size_t(i)].accountId == saveRepo.table().activeAccountId) {
+                saveAccUi.accCursor = i;
+                for (int j = 0; j < int(accts[size_t(i)].slots.size()); ++j) {
+                    if (accts[size_t(i)].slots[size_t(j)].slotId == saveRepo.table().activeSlotId) {
+                        saveAccUi.slotCursor = j;
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+        clock.reset();
+        input.clear();
+    };
+    const auto applySelectedAccountSlot = [&]() {
+        const auto& accts = saveRepo.table().accounts;
+        if (accts.empty() || saveAccUi.accCursor < 0 || saveAccUi.accCursor >= int(accts.size())) { return; }
+        const std::string accId = accts[size_t(saveAccUi.accCursor)].accountId;
+        const auto& slots = accts[size_t(saveAccUi.accCursor)].slots;
+        if (slots.empty() || saveAccUi.slotCursor < 0 || saveAccUi.slotCursor >= int(slots.size())) { return; }
+        const std::string slotId = slots[size_t(saveAccUi.slotCursor)].slotId;
+
+        if (!saveRepo.selectAccountSlot(accId, slotId)) {
+            saveAccUi.status = trText(settings.language, "写入 accounts.map 失败", "Failed to update accounts.map");
+            return;
+        }
+        SaveGame loaded;
+        const SaveRead readRes = saveRepo.loadActive(loaded);
+        if (readRes == SaveRead::Invalid) {
+            playerSaveError = true;
+            saveAccUi.status = trText(settings.language, "存档解压或校验失败", "Corrupted compressed save");
+            return;
+        }
+        playerSaveError = false;
+        playerSave = (readRes == SaveRead::Valid) ? loaded : SaveGame{};
+        unlockedMaps = playerSave.maps.empty() ? defaultMaps(playerSave.level1Cleared) : playerSave.maps;
+        for (int id : debugUnlockMaps) { if (!hasMapId(unlockedMaps, id)) { unlockedMaps.push_back(id); } }
+        entryMenu.setHasSave(playerSave.generation > 0);
+        if (appScene == AppScene::Play && battle.sourceScene() && readRes == SaveRead::Valid) {
+            if (battle.sourceScene()->level().id() != 0) { returnVillage(); }
+            if (battle.sourceScene() && battle.sourceScene()->level().id() == 0) {
+                continueGame();
+                if (!pause.paused()) { pause.toggleManual(); }
+            }
+            saveAccUi.open = false;
+            closeSettingsOverlay();
+            return;
+        }
+        saveAccUi.status = readRes == SaveRead::Valid
+            ? trText(settings.language, "已切换并读取该账号存档", "Switched & loaded slot")
+            : trText(settings.language, "已切换至空存档槽位", "Switched to empty slot");
+    };
+    const auto returnToTitleFromSettings = [&]() {
+        if (sessionStarted && battle.sourceScene()) {
+            persistPlayer();
+            if (battle.sourceScene()->level().id() != 0) { returnVillage(); }
+        }
+        saveAccUi = {};
+        keyMapUi = {};
+        settingsUi = {};
+        pause.resume();
+        village.close();
+        village.releaseUp();
+        bag.open = false;
+        bag.mode = 0;
+        gameOver = {};
+        entryOverlay = EntryOverlay::None;
+        appScene = AppScene::Entry;
+        entryMenu.setHasSave(!playerSaveError && playerSave.generation > 0);
+        audio.music(GameAudio::MusicBegin);
+        clock.reset();
+        input.clear();
+    };
+    const auto activateSettingsRow = [&](int rowIdx, bool& timingResetOut) {
+        const AppLanguage lang = settings.language;
+        if (rowIdx == 0) {
+            settings.language = (settings.language == AppLanguage::ZhCn) ? AppLanguage::EnUs : AppLanguage::ZhCn;
+            if (saveBase) { saveSettings(saveBase, settings); }
+            settingsUi.status = trText(settings.language, "语言已切换为简体中文", "Language switched to English");
+        } else if (rowIdx == 1) {
+            openKeyMapOverlay(controller, keyMapUi, gamepadMode);
+        } else if (rowIdx == 2) {
+            if (saveRepo.rootDir().empty()) {
+                settingsUi.status = trText(lang, "当前未指定存档目录", "No save root configured");
+            } else {
+                openSaveAccountOverlay();
+            }
+        } else if (rowIdx == 3) {
+            audio.toggleMute();
+            settingsUi.status = audio.muted()
+                ? trText(lang, "已开启静音", "Audio muted")
+                : trText(lang, "声音已恢复", "Audio enabled");
+        } else if (appScene == AppScene::Play && rowIdx == 4) {
+            closeSettingsOverlay();
+            timingResetOut = true;
+        } else if (appScene == AppScene::Play && rowIdx == 5) {
+            returnToTitleFromSettings();
+            timingResetOut = true;
+        } else {
+            closeSettingsOverlay();
+            timingResetOut = true;
+        }
+        clock.reset();
+        input.clear();
+    };
+    const auto handleSettingsKeyDown = [&](int scancode, bool& timingResetOut) {
+        const int total = SettingsUiState::totalRows(appScene);
+        if (scancode == SDL_SCANCODE_UP || scancode == SDL_SCANCODE_W) {
+            settingsUi.row = (settingsUi.row + total - 1) % total;
+        } else if (scancode == SDL_SCANCODE_DOWN || scancode == SDL_SCANCODE_S) {
+            settingsUi.row = (settingsUi.row + 1) % total;
+        } else if ((scancode == SDL_SCANCODE_LEFT || scancode == SDL_SCANCODE_A ||
+                    scancode == SDL_SCANCODE_RIGHT || scancode == SDL_SCANCODE_D) &&
+                   (settingsUi.row == 0 || settingsUi.row == 3)) {
+            activateSettingsRow(settingsUi.row, timingResetOut);
+        } else if (scancode == SDL_SCANCODE_RETURN || scancode == SDL_SCANCODE_SPACE) {
+            activateSettingsRow(settingsUi.row, timingResetOut);
+        } else if (scancode == SDL_SCANCODE_ESCAPE || scancode == SDL_SCANCODE_F1 || scancode == SDL_SCANCODE_F10) {
+            closeSettingsOverlay();
+            timingResetOut = true;
+        }
+    };
+    const auto handleSettingsPadCode = [&](int code, bool& timingResetOut) {
+        const int total = SettingsUiState::totalRows(appScene);
+        if (code == SDL_CONTROLLER_BUTTON_DPAD_UP) {
+            settingsUi.row = (settingsUi.row + total - 1) % total;
+        } else if (code == SDL_CONTROLLER_BUTTON_DPAD_DOWN) {
+            settingsUi.row = (settingsUi.row + 1) % total;
+        } else if ((code == SDL_CONTROLLER_BUTTON_DPAD_LEFT || code == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) &&
+                   (settingsUi.row == 0 || settingsUi.row == 3)) {
+            activateSettingsRow(settingsUi.row, timingResetOut);
+        } else if (code == SDL_CONTROLLER_BUTTON_A) {
+            activateSettingsRow(settingsUi.row, timingResetOut);
+        } else if (code == SDL_CONTROLLER_BUTTON_B || code == SDL_CONTROLLER_BUTTON_START ||
+                   code == SDL_CONTROLLER_BUTTON_BACK) {
+            closeSettingsOverlay();
+            timingResetOut = true;
+        }
+    };
+    const auto handleSettingsPointerDown = [&](float x, float y, bool& timingResetOut) {
+        const int total = SettingsUiState::totalRows(appScene);
+        if (x >= SettingsUiState::kRowX && x < SettingsUiState::kRowX + SettingsUiState::kRowW &&
+            y >= SettingsUiState::kRowTop && y < SettingsUiState::kRowTop + total * SettingsUiState::kRowH) {
+            const int r = int(y - SettingsUiState::kRowTop) / SettingsUiState::kRowH;
+            settingsUi.row = r;
+            activateSettingsRow(r, timingResetOut);
+            return;
+        }
+        if (x < SettingsUiState::kPanelX || x >= SettingsUiState::kPanelX + SettingsUiState::kPanelW ||
+            y < SettingsUiState::kPanelY || y >= SettingsUiState::kPanelY + SettingsUiState::kPanelH) {
+            closeSettingsOverlay();
+            timingResetOut = true;
+        }
+    };
+    const auto activateSaveAccountBtn = [&](int btnIdx) {
+        const AppLanguage lang = settings.language;
+        const auto& tbl = saveRepo.table();
+        if (tbl.accounts.empty()) { return; }
+        const auto& acc = tbl.accounts[size_t(std::clamp(saveAccUi.accCursor, 0, int(tbl.accounts.size()) - 1))];
+        if (btnIdx == 0) {
+            applySelectedAccountSlot();
+        } else if (btnIdx == 1) {
+            if (!(sessionStarted && battle.sourceScene()) || playerSaveError) {
+                saveAccUi.status = trText(lang, "请先开始或继续游戏后再写入当前槽位", "Enter game before saving to slot");
+                return;
+            }
+            if (acc.slots.empty()) { return; }
+            const int sIdx = std::clamp(saveAccUi.slotCursor, 0, int(acc.slots.size()) - 1);
+            const std::string targetSlot = acc.slots[size_t(sIdx)].slotId;
+            if (!saveRepo.selectAccountSlot(acc.accountId, targetSlot)) { return; }
+            SaveGame out = battle.sourceScene()->saveGame();
+            out.generation = playerSave.generation;
+            out.active = 0;
+            out.level1Cleared = progress.level1Cleared;
+            out.maps = unlockedMaps;
+            out.female = role.female();
+            out.appearance = role.appearance();
+            CompressStats cstats;
+            if (saveRepo.saveSlot(acc.accountId, targetSlot, out, "", &cstats)) {
+                playerSave = out;
+                entryMenu.setHasSave(true);
+                saveAccUi.status = trText(lang, "已压缩保存: ", "Compressed & saved: ") +
+                    std::to_string(cstats.rawBytes) + "B->" + std::to_string(cstats.packedBytes) +
+                    "B (" + std::to_string(cstats.ratioPercent()) + "%)";
+            } else {
+                saveAccUi.status = trText(lang, "写入压缩存档失败", "Failed to write compressed save");
+            }
+        } else if (btnIdx == 2) {
+            std::string newName = "勇者" + std::to_string(tbl.accounts.size() + 1) + "号";
+            host::promptText(trText(lang, "输入新账号名称", "New account name"), newName, 14);
+            const std::string created = saveRepo.createAccount(newName, true);
+            if (!created.empty()) {
+                saveAccUi.accCursor = int(saveRepo.table().accounts.size()) - 1;
+                saveAccUi.slotCursor = 0;
+                playerSave = {};
+                playerSaveError = false;
+                entryMenu.setHasSave(false);
+                saveAccUi.status = trText(lang, "已新建账号并创建 SD 目录: ", "Created account dir: ") + created;
+            }
+        } else if (btnIdx == 3) {
+            std::string label = trText(lang, "存档 ", "Slot ") + std::to_string(acc.slots.size() + 1);
+            const std::string created = saveRepo.createSlot(acc.accountId, label, true);
+            if (!created.empty()) {
+                const auto* updatedAcc = saveRepo.table().findAccount(acc.accountId);
+                saveAccUi.slotCursor = updatedAcc ? int(updatedAcc->slots.size()) - 1 : 0;
+                playerSave = {};
+                playerSaveError = false;
+                entryMenu.setHasSave(false);
+                saveAccUi.status = trText(lang, "已新建槽位: ", "Created slot: ") + created;
+            }
+        } else if (btnIdx == 4) {
+            std::string renameTo = acc.displayName;
+            if (host::promptText(trText(lang, "修改账号名称", "Rename account"), renameTo, 14) &&
+                saveRepo.renameAccount(acc.accountId, renameTo)) {
+                saveAccUi.status = trText(lang, "账号已改名", "Account renamed");
+            } else {
+                saveAccUi.status = trText(lang, "改名需要在支持软键盘设备上输入", "Rename uses Switch keyboard");
+            }
+        } else {
+            if (saveAccUi.pane == 0 && tbl.accounts.size() > 1) {
+                if (saveRepo.deleteAccount(acc.accountId)) {
+                    saveAccUi.accCursor = 0;
+                    saveAccUi.slotCursor = 0;
+                    applySelectedAccountSlot();
+                    saveAccUi.status = trText(lang, "已删除账号目录及映射", "Account deleted");
+                }
+            } else if (!acc.slots.empty()) {
+                const int sIdx = std::clamp(saveAccUi.slotCursor, 0, int(acc.slots.size()) - 1);
+                if (saveRepo.deleteSlot(acc.accountId, acc.slots[size_t(sIdx)].slotId)) {
+                    saveAccUi.slotCursor = 0;
+                    applySelectedAccountSlot();
+                    saveAccUi.status = trText(lang, "已删除或清空槽位", "Slot deleted/cleared");
+                }
+            }
+        }
+    };
+    const auto handleSaveAccountKeyDown = [&](int scancode) {
+        const auto& tbl = saveRepo.table();
+        const int accCount = int(tbl.accounts.size());
+        const int slotCount = accCount > 0 ? int(tbl.accounts[size_t(std::clamp(saveAccUi.accCursor, 0, accCount - 1))].slots.size()) : 0;
+        if (scancode == SDL_SCANCODE_ESCAPE) { saveAccUi.open = false; return; }
+        if (scancode == SDL_SCANCODE_TAB) { saveAccUi.pane = (saveAccUi.pane + 1) % 3; return; }
+        if (scancode == SDL_SCANCODE_LEFT || scancode == SDL_SCANCODE_A) {
+            if (saveAccUi.pane == 2) { saveAccUi.btnCursor = (saveAccUi.btnCursor + SaveAccountUiState::kBtnCount - 1) % SaveAccountUiState::kBtnCount; }
+            else { saveAccUi.pane = (saveAccUi.pane + 2) % 3; }
+        } else if (scancode == SDL_SCANCODE_RIGHT || scancode == SDL_SCANCODE_D) {
+            if (saveAccUi.pane == 2) { saveAccUi.btnCursor = (saveAccUi.btnCursor + 1) % SaveAccountUiState::kBtnCount; }
+            else { saveAccUi.pane = (saveAccUi.pane + 1) % 3; }
+        } else if (scancode == SDL_SCANCODE_UP || scancode == SDL_SCANCODE_W) {
+            if (saveAccUi.pane == 0 && accCount > 0) { saveAccUi.accCursor = (saveAccUi.accCursor + accCount - 1) % accCount; saveAccUi.slotCursor = 0; }
+            else if (saveAccUi.pane == 1 && slotCount > 0) { saveAccUi.slotCursor = (saveAccUi.slotCursor + slotCount - 1) % slotCount; }
+            else if (saveAccUi.pane == 2) { saveAccUi.pane = 1; }
+        } else if (scancode == SDL_SCANCODE_DOWN || scancode == SDL_SCANCODE_S) {
+            if (saveAccUi.pane == 0 && accCount > 0) { saveAccUi.accCursor = (saveAccUi.accCursor + 1) % accCount; saveAccUi.slotCursor = 0; }
+            else if (saveAccUi.pane == 1 && slotCount > 0) { saveAccUi.slotCursor = (saveAccUi.slotCursor + 1) % slotCount; }
+        } else if (scancode == SDL_SCANCODE_RETURN || scancode == SDL_SCANCODE_SPACE) {
+            if (saveAccUi.pane == 2) { activateSaveAccountBtn(saveAccUi.btnCursor); }
+            else { applySelectedAccountSlot(); }
+        } else if (scancode == SDL_SCANCODE_DELETE || scancode == SDL_SCANCODE_BACKSPACE) {
+            activateSaveAccountBtn(5);
+        }
+    };
+    const auto handleSaveAccountPadCode = [&](int code) {
+        const auto& tbl = saveRepo.table();
+        const int accCount = int(tbl.accounts.size());
+        const int slotCount = accCount > 0 ? int(tbl.accounts[size_t(std::clamp(saveAccUi.accCursor, 0, accCount - 1))].slots.size()) : 0;
+        if (code == SDL_CONTROLLER_BUTTON_B || code == SDL_CONTROLLER_BUTTON_START || code == SDL_CONTROLLER_BUTTON_BACK) {
+            saveAccUi.open = false;
+            return;
+        }
+        if (code == SDL_CONTROLLER_BUTTON_LEFTSHOULDER) { saveAccUi.pane = (saveAccUi.pane + 2) % 3; return; }
+        if (code == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) { saveAccUi.pane = (saveAccUi.pane + 1) % 3; return; }
+        if (code == SDL_CONTROLLER_BUTTON_X) { activateSaveAccountBtn(1); return; }
+        if (code == SDL_CONTROLLER_BUTTON_Y) { activateSaveAccountBtn(4); return; }
+        if (code == SDL_CONTROLLER_BUTTON_DPAD_LEFT) {
+            if (saveAccUi.pane == 2) { saveAccUi.btnCursor = (saveAccUi.btnCursor + SaveAccountUiState::kBtnCount - 1) % SaveAccountUiState::kBtnCount; }
+            else { saveAccUi.pane = (saveAccUi.pane + 2) % 3; }
+        } else if (code == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) {
+            if (saveAccUi.pane == 2) { saveAccUi.btnCursor = (saveAccUi.btnCursor + 1) % SaveAccountUiState::kBtnCount; }
+            else { saveAccUi.pane = (saveAccUi.pane + 1) % 3; }
+        } else if (code == SDL_CONTROLLER_BUTTON_DPAD_UP) {
+            if (saveAccUi.pane == 0 && accCount > 0) { saveAccUi.accCursor = (saveAccUi.accCursor + accCount - 1) % accCount; saveAccUi.slotCursor = 0; }
+            else if (saveAccUi.pane == 1 && slotCount > 0) { saveAccUi.slotCursor = (saveAccUi.slotCursor + slotCount - 1) % slotCount; }
+            else if (saveAccUi.pane == 2) { saveAccUi.pane = 1; }
+        } else if (code == SDL_CONTROLLER_BUTTON_DPAD_DOWN) {
+            if (saveAccUi.pane == 0 && accCount > 0) { saveAccUi.accCursor = (saveAccUi.accCursor + 1) % accCount; saveAccUi.slotCursor = 0; }
+            else if (saveAccUi.pane == 1 && slotCount > 0) { saveAccUi.slotCursor = (saveAccUi.slotCursor + 1) % slotCount; }
+        } else if (code == SDL_CONTROLLER_BUTTON_A) {
+            if (saveAccUi.pane == 2) { activateSaveAccountBtn(saveAccUi.btnCursor); }
+            else if (saveAccUi.pane == 0) { saveAccUi.pane = 1; }
+            else { applySelectedAccountSlot(); }
+        }
+    };
+    const auto handleSaveAccountPointerDown = [&](float x, float y) {
+        const auto& tbl = saveRepo.table();
+        const int visibleRows = SaveAccountUiState::kListH / SaveAccountUiState::kRowH;
+        for (int i = 0; i < SaveAccountUiState::kBtnCount; ++i) {
+            const SDL_Rect r = saveAccButtonRect(i);
+            if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) {
+                saveAccUi.pane = 2;
+                saveAccUi.btnCursor = i;
+                activateSaveAccountBtn(i);
+                return;
+            }
+        }
+        if (x >= SaveAccountUiState::kAccX && x < SaveAccountUiState::kAccX + SaveAccountUiState::kAccW &&
+            y >= SaveAccountUiState::kAccY + 6 && y < SaveAccountUiState::kAccY + SaveAccountUiState::kListH) {
+            const int accFirst = std::max(0, saveAccUi.accCursor - visibleRows + 1);
+            const int clicked = accFirst + int(y - (SaveAccountUiState::kAccY + 6)) / SaveAccountUiState::kRowH;
+            if (clicked >= 0 && clicked < int(tbl.accounts.size())) {
+                saveAccUi.pane = 0;
+                saveAccUi.accCursor = clicked;
+                saveAccUi.slotCursor = 0;
+            }
+            return;
+        }
+        if (x >= SaveAccountUiState::kSlotX && x < SaveAccountUiState::kSlotX + SaveAccountUiState::kSlotW &&
+            y >= SaveAccountUiState::kSlotY + 6 && y < SaveAccountUiState::kSlotY + SaveAccountUiState::kListH &&
+            !tbl.accounts.empty()) {
+            const auto& acc = tbl.accounts[size_t(saveAccUi.accCursor)];
+            const int slotFirst = std::max(0, saveAccUi.slotCursor - visibleRows + 1);
+            const int clicked = slotFirst + int(y - (SaveAccountUiState::kSlotY + 6)) / SaveAccountUiState::kRowH;
+            if (clicked >= 0 && clicked < int(acc.slots.size())) {
+                saveAccUi.pane = 1;
+                saveAccUi.slotCursor = clicked;
+            }
+            return;
+        }
+        if (x < SaveAccountUiState::kPanelX || x >= SaveAccountUiState::kPanelX + SaveAccountUiState::kPanelW ||
+            y < SaveAccountUiState::kPanelY || y >= SaveAccountUiState::kPanelY + SaveAccountUiState::kPanelH) {
+            saveAccUi.open = false;
+        }
+    };
     const auto handlePlayPadCode = [&](int code, bool& timingResetOut) {
         if ((appScene == AppScene::Entry) && entryOverlay == EntryOverlay::Help && !pause.paused()) {
-            if (code == SDL_CONTROLLER_BUTTON_DPAD_LEFT) { helpBrowser.prev(); }
+            if (code == SDL_CONTROLLER_BUTTON_START) { helpBrowser.close(); entryOverlay = EntryOverlay::None; openSettingsOverlay(false); timingResetOut = true; }
+            else if (code == SDL_CONTROLLER_BUTTON_DPAD_LEFT) { helpBrowser.prev(); }
             else if (code == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) { helpBrowser.next(); }
             else if (code == SDL_CONTROLLER_BUTTON_B) { helpBrowser.close(); entryOverlay = EntryOverlay::None; }
             return;
         }
         if ((appScene == AppScene::Entry) && entryOverlay == EntryOverlay::Maker && !pause.paused()) {
-            if (code == SDL_CONTROLLER_BUTTON_B) { entryOverlay = EntryOverlay::None; }
+            if (code == SDL_CONTROLLER_BUTTON_START) { entryOverlay = EntryOverlay::None; openSettingsOverlay(false); timingResetOut = true; }
+            else if (code == SDL_CONTROLLER_BUTTON_B) { entryOverlay = EntryOverlay::None; }
             return;
         }
         if ((appScene == AppScene::Entry) && !pause.paused()) {
-            if (code == SDL_CONTROLLER_BUTTON_DPAD_UP) { entryMenu.move(-1); entryPressed = false; }
+            if (code == SDL_CONTROLLER_BUTTON_START) { openSettingsOverlay(false); timingResetOut = true; }
+            else if (code == SDL_CONTROLLER_BUTTON_DPAD_UP) { entryMenu.move(-1); entryPressed = false; }
             else if (code == SDL_CONTROLLER_BUTTON_DPAD_DOWN) { entryMenu.move(1); entryPressed = false; }
             else if (code == SDL_CONTROLLER_BUTTON_A) { activateEntry(); timingResetOut = true; }
             else if (code == SDL_CONTROLLER_BUTTON_B) {
@@ -3894,11 +4711,31 @@ int main(int argc, char** argv) {
             return;
         }
         if ((appScene == AppScene::RoleSelect)) {
-            if (code == SDL_CONTROLLER_BUTTON_A) { timingResetOut |= confirmRole(); }
-            else if (code == SDL_CONTROLLER_BUTTON_DPAD_LEFT) { role.setAppearance(role.appearance() == 1 ? 4 : role.appearance() - 1); }
-            else if (code == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) { role.setAppearance(role.appearance() == 4 ? 1 : role.appearance() + 1); }
-            else if (code == SDL_CONTROLLER_BUTTON_DPAD_UP || code == SDL_CONTROLLER_BUTTON_DPAD_DOWN) { role.setFemale(!role.female()); }
+            if (code == SDL_CONTROLLER_BUTTON_START) { openSettingsOverlay(false); timingResetOut = true; }
+            else if (code == SDL_CONTROLLER_BUTTON_DPAD_UP) { roleCursor = (roleCursor + 4) % 5; }
+            else if (code == SDL_CONTROLLER_BUTTON_DPAD_DOWN) { roleCursor = (roleCursor + 1) % 5; }
+            else if (code == SDL_CONTROLLER_BUTTON_DPAD_LEFT || code == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) {
+                const int step = code == SDL_CONTROLLER_BUTTON_DPAD_RIGHT ? 1 : -1;
+                if (roleCursor == 0) { role.setFemale(!role.female()); }
+                else if (roleCursor == 1) { role.setAppearance(((role.appearance() - 1 + step + 4) % 4) + 1); }
+                else if (roleCursor == 2) { role.setMage(!role.mage()); }
+            }
+            else if (code == SDL_CONTROLLER_BUTTON_A) {
+                if (roleCursor == 0) { role.setFemale(!role.female()); }
+                else if (roleCursor == 1) { role.setAppearance((role.appearance() % 4) + 1); }
+                else if (roleCursor == 2) { role.setMage(!role.mage()); }
+                else if (roleCursor == 3) {
+                    host::promptText("请输入角色名", roleName, 14);
+                    clock.reset(); input.clear(); timingResetOut = true;
+                } else {
+                    timingResetOut |= confirmRole();
+                }
+            }
             else if (code == SDL_CONTROLLER_BUTTON_X) { role.setMage(!role.mage()); }
+            else if (code == SDL_CONTROLLER_BUTTON_Y) {
+                host::promptText("请输入角色名", roleName, 14);
+                clock.reset(); input.clear(); timingResetOut = true;
+            }
             else if (code == SDL_CONTROLLER_BUTTON_B) { appScene = AppScene::Entry; SDL_StopTextInput(); }
             return;
         }
@@ -3909,6 +4746,35 @@ int main(int argc, char** argv) {
             else if (code == SDL_CONTROLLER_BUTTON_DPAD_UP) { petSelectMove(-kPetGridColumns); }
             else if (code == SDL_CONTROLLER_BUTTON_DPAD_DOWN) { petSelectMove(kPetGridColumns); }
             else if (code == SDL_CONTROLLER_BUTTON_A) { petToggleWork(); }
+            clock.reset(); input.clear(); timingResetOut = true;
+            return;
+        }
+        if (battle.sourceScene() && village.view() == VillageView::Equipment && !bag.open && !pause.paused()) {
+            if (code == SDL_CONTROLLER_BUTTON_B || code == SDL_CONTROLLER_BUTTON_A || code == SDL_CONTROLLER_BUTTON_START) {
+                village.close();
+            } else if (code == SDL_CONTROLLER_BUTTON_DPAD_LEFT || code == SDL_CONTROLLER_BUTTON_LEFTSHOULDER) {
+                village.selectEquipmentTab((village.equipmentTab() + 2) % 3);
+            } else if (code == SDL_CONTROLLER_BUTTON_DPAD_RIGHT || code == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) {
+                village.selectEquipmentTab((village.equipmentTab() + 1) % 3);
+            } else if (code == SDL_CONTROLLER_BUTTON_X || code == SDL_CONTROLLER_BUTTON_Y) {
+                village.showEquipmentHelp(!village.equipmentHelp());
+            }
+            clock.reset(); input.clear(); timingResetOut = true;
+            return;
+        }
+        if (battle.sourceScene() && village.view() == VillageView::Map && !bag.open && !pause.paused()) {
+            const auto maps = collectPlayableUnlockedMaps();
+            if (!maps.empty()) {
+                if (code == SDL_CONTROLLER_BUTTON_DPAD_LEFT || code == SDL_CONTROLLER_BUTTON_DPAD_UP) {
+                    mapCursor = (mapCursor + int(maps.size()) - 1) % int(maps.size());
+                } else if (code == SDL_CONTROLLER_BUTTON_DPAD_RIGHT || code == SDL_CONTROLLER_BUTTON_DPAD_DOWN) {
+                    mapCursor = (mapCursor + 1) % int(maps.size());
+                } else if (code == SDL_CONTROLLER_BUTTON_A) {
+                    const int selected = currentMapSelectedId();
+                    if (selected > 0) { timingResetOut |= enterLevel(selected); }
+                }
+            }
+            if (code == SDL_CONTROLLER_BUTTON_B || code == SDL_CONTROLLER_BUTTON_START) { village.close(); }
             clock.reset(); input.clear(); timingResetOut = true;
             return;
         }
@@ -3954,12 +4820,16 @@ int main(int argc, char** argv) {
             clock.reset(); input.clear(); timingResetOut = true;
             return;
         }
+        if (code == SDL_CONTROLLER_BUTTON_START) {
+            openSettingsOverlay(appScene == AppScene::Play);
+            timingResetOut = true;
+            return;
+        }
         if (pause.paused()) {
             if (code == SDL_CONTROLLER_BUTTON_BACK) {
-                openKeyMapOverlay(controller, keyMapUi);
-                clock.reset(); input.clear(); timingResetOut = true;
-            } else if (code == SDL_CONTROLLER_BUTTON_START || code == SDL_CONTROLLER_BUTTON_B ||
-                       code == keymap.binding(BindAction::Pause).pad) {
+                openSettingsOverlay(true);
+                timingResetOut = true;
+            } else if (code == SDL_CONTROLLER_BUTTON_B || code == keymap.binding(BindAction::Pause).pad) {
                 pause.resume(); clock.reset(); input.clear(); timingResetOut = true;
             }
             return;
@@ -3979,7 +4849,7 @@ int main(int argc, char** argv) {
         if (code == SDL_CONTROLLER_BUTTON_BACK && !padBoundAnywhere(code)) { running = false; return; }
 #endif
         if (code == keymap.binding(BindAction::Pause).pad) {
-            pause.toggleManual(); clock.reset(); input.clear(); timingResetOut = true; return;
+            openSettingsOverlay(true); timingResetOut = true; return;
         }
         if (code == keymap.binding(BindAction::Mute).pad) { audio.toggleMute(); }
         if (code == keymap.binding(BindAction::Reset).pad && !record && !replay) {
@@ -3995,6 +4865,192 @@ int main(int argc, char** argv) {
         input.fast2 |= code == keymap.binding(BindAction::Fast2).pad;
         input.fast3 |= code == keymap.binding(BindAction::Fast3).pad;
         input.fast4 |= code == keymap.binding(BindAction::Fast4).pad;
+    };
+    const auto handlePointerMotion = [&](float x, float y) {
+        if (saveAccUi.open || keyMapUi.open || settingsUi.open || pause.paused() || gameOver.active) { return; }
+        if ((appScene == AppScene::Entry) && entryOverlay == EntryOverlay::None) {
+            const EntryButton* buttons = entryButtons();
+            for (int i = 0; i < entryMenu.itemCount(); ++i) {
+                const SDL_Rect& hit = buttons[i].hit;
+                if (x >= hit.x && x < hit.x + hit.w && y >= hit.y && y < hit.y + hit.h) { entryMenu.setSelection(i); break; }
+            }
+            return;
+        }
+        if ((appScene == AppScene::Play) && village.view() == VillageView::Pet && battle.sourceScene()) {
+            petPanel.hover = -1;
+            const auto& pets = battle.sourceScene()->pets();
+            for (std::size_t i = 0; i < pets.size() && i < std::size_t(kPetGridCapacity); ++i) {
+                int cx = 0, cy = 0; petSlotCenter(int(i), cx, cy);
+                if (x >= cx - kPetIconSize / 2 && x < cx + kPetIconSize / 2 &&
+                    y >= cy - kPetIconSize / 2 && y < cy + kPetIconSize / 2) {
+                    petPanel.hover = int(i); break;
+                }
+            }
+        }
+    };
+    const auto handlePointerDown = [&](float x, float y, bool& timingResetOut) {
+        if (saveAccUi.open) {
+            handleSaveAccountPointerDown(x, y);
+            clock.reset(); input.clear(); timingResetOut = true;
+            return;
+        }
+        if (keyMapUi.open) {
+            handleKeyMapMouseDown(x, y, controller, saveBase, keymap, keyMapUi, entryOverlay, settings.language);
+            clock.reset(); input.clear(); timingResetOut = true;
+            return;
+        }
+        if (settingsUi.open) {
+            handleSettingsPointerDown(x, y, timingResetOut);
+            return;
+        }
+        if (pause.paused()) {
+            if (x >= 280 && x < 480 && y >= 306 && y < 332) {
+                openSettingsOverlay(true);
+            } else {
+                pause.resume();
+            }
+            clock.reset(); input.clear(); timingResetOut = true;
+            return;
+        }
+        if (gameOver.active) {
+            if (gameOver.finished) {
+                if (returnVillageAfterDefeat()) { timingResetOut = true; }
+                else { std::fprintf(stderr, "Defeat return failed; staying on the defeat board\n"); }
+            }
+            return;
+        }
+        if (!(appScene == AppScene::Entry) && !(appScene == AppScene::RoleSelect) && battle.sourceScene() && bagAssets.ready) {
+            const bool hudBag = x >= 232 && x < 312 && y >= 38 && y < 72;
+            const bool closeButton = bag.open && bag.mode == 0 && x >= 748 && x < 778 && y >= 104 && y < 132;
+            if (bag.open ? (closeButton || hudBag) : hudBag) {
+                bag.open = !bag.open; bag.mode = 0; bag.notice.clear(); bag.noticeTicks = 0;
+                clock.reset(); input.clear(); timingResetOut = true;
+                return;
+            }
+        }
+        if (bag.open && battle.sourceScene()) {
+            SourceScene* scene = battle.sourceScene();
+            if (bag.mode == 0) {
+                const int ox = 172, oy = 100;
+                if (x >= ox + 366 && x < ox + 598 && y >= oy + 36 && y < oy + 62) {
+                    bag.tab ^= 1; clock.reset(); input.clear(); timingResetOut = true; return;
+                }
+                const int count = int(scene->inventory().size());
+                if (count > 0 && x >= ox + 366 && x < ox + 598 && y >= oy + 66 && y < oy + 306) {
+                    const int first = std::max(0, bag.cursor - 5);
+                    const int row = int(y - (oy + 66)) / 40;
+                    const int idx = first + row;
+                    if (idx >= 0 && idx < count) {
+                        if (bag.cursor == idx) {
+                            bag.notice = scene->equipInventory(std::size_t(idx)) ? "装备已更换，属性已重新计算" : "该物品不能装备";
+                            bag.noticeTicks = 120;
+                        } else {
+                            bag.cursor = idx;
+                        }
+                        clock.reset(); input.clear(); timingResetOut = true; return;
+                    }
+                }
+            } else if (bag.mode == 1) {
+                const int ox = 142, oy = 102;
+                if (y >= oy + 120 && y < oy + 144 && x >= ox + 296 && x < ox + 520) { bag.luck = !bag.luck; }
+                else if (y >= oy + 144 && y < oy + 168 && x >= ox + 296 && x < ox + 520) { bag.wish = !bag.wish; }
+                else if (y >= oy + 168 && y < oy + 192 && x >= ox + 296 && x < ox + 520) { bag.protect = !bag.protect; }
+                clock.reset(); input.clear(); timingResetOut = true;
+            }
+            return;
+        }
+        if ((appScene == AppScene::Entry) && entryOverlay == EntryOverlay::None) {
+            const EntryButton* buttons = entryButtons();
+            entryPressed = false; entryPressedIndex = -1;
+            for (int i = 0; i < entryMenu.itemCount(); ++i) {
+                const SDL_Rect& hit = buttons[i].hit;
+                if (x >= hit.x && x < hit.x + hit.w && y >= hit.y && y < hit.y + hit.h) {
+                    entryMenu.setSelection(i); entryPressed = true; entryPressedIndex = i; break;
+                }
+            }
+            return;
+        }
+        if ((appScene == AppScene::RoleSelect)) {
+            if (y >= 143 && y <= 243 && x >= 663 && x < 758) { role.setFemale(false); roleCursor = 0; }
+            else if (y >= 143 && y <= 243 && x >= 803 && x < 898) { role.setFemale(true); roleCursor = 0; }
+            else if (y >= 262 && y <= 328 && x >= 636 && x < 930) { role.setAppearance(std::clamp(int((x - 640) / 75) + 1, 1, 4)); roleCursor = 1; }
+            else if (y >= 340 && y <= 406 && x >= 636 && x < 704) { role.setMage(false); roleCursor = 2; }
+            else if (y >= 340 && y <= 406 && x >= 711 && x < 779) { role.setMage(true); roleCursor = 2; }
+            else if (y >= 422 && y <= 452 && x >= 664 && x <= 858) {
+                roleCursor = 3;
+                host::promptText("请输入角色名", roleName, 14);
+                clock.reset(); input.clear(); timingResetOut = true;
+            }
+            else if (y >= 495 && y <= 550 && x >= 680 && x <= 890) { roleCursor = 4; timingResetOut |= confirmRole(); }
+            return;
+        }
+        if (!(appScene == AppScene::Entry) && village.view() == VillageView::Map) {
+            if (x >= 764 && x < 846 && y >= 502 && y < 536) { village.close(); return; }
+            for (int i = kMapButtonCount - 1; i >= 0; --i) {
+                const SDL_Rect& box = mapButtons.boxes[std::size_t(i)];
+                if (box.w <= 0 || !hasMapId(unlockedMaps, i + 1)) { continue; }
+                const int px = int(x), py = int(y);
+                if (px < box.x || py < box.y || px >= box.x + box.w || py >= box.y + box.h) { continue; }
+                const auto& mask = mapButtons.hitMasks[std::size_t(i)];
+                const std::size_t bit = std::size_t(py) * std::size_t(mapButtons.maskWidths[std::size_t(i)]) + std::size_t(px);
+                if (mask.empty() || !(mask[bit / 32] & (std::uint32_t(1) << (bit % 32)))) { continue; }
+                std::string levelFile, nearFile, farFile;
+                if (levelImplemented(i + 1) && levelAssetPaths(i + 1, levelFile, nearFile, farFile)) {
+                    timingResetOut |= enterLevel(i + 1);
+                } else { std::printf("map_unimplemented=%d\n", i + 1); }
+                break;
+            }
+            return;
+        }
+        if (!(appScene == AppScene::Entry) && (village.view() == VillageView::Pet || village.view() == VillageView::Equipment)) {
+            if (x >= 725 && x <= 757 && y >= 150 && y <= 182) { village.close(); petPanel = {}; }
+            else if (village.view() == VillageView::Pet) {
+                SourceScene* scene = battle.sourceScene();
+                if (scene) {
+                    const auto& pets = scene->pets();
+                    const int workX = kPetPanelX + kPetWorkButtonX, workY = kPetPanelY + kPetWorkButtonY;
+                    int hit = -1;
+                    for (std::size_t i = 0; i < pets.size() && i < std::size_t(kPetGridCapacity); ++i) {
+                        int cx = 0, cy = 0; petSlotCenter(int(i), cx, cy);
+                        if (x >= cx - kPetIconSize / 2 && x < cx + kPetIconSize / 2 &&
+                            y >= cy - kPetIconSize / 2 && y < cy + kPetIconSize / 2) { hit = int(i); break; }
+                    }
+                    if (hit >= 0) { petPanel.selected = hit; petPanel.hover = hit; }
+                    else if (petPanel.selected >= 0 && x >= workX && x < workX + 50 && y >= workY && y < workY + 23) {
+                        petToggleWork();
+                    } else if (x >= kPetPanelX && x < kPetPanelX + 606 && y >= kPetPanelY && y < kPetPanelY + 333) {
+                        petPanel.selected = -1;
+                    }
+                }
+            }
+            else if (village.view() == VillageView::Equipment) {
+                if (y >= 207 && y <= 234 && x >= 174 && x <= 365) { village.selectEquipmentTab(int(x - 174) / 64); }
+                else if (x >= 740 && x <= 775 && y >= 200 && y <= 245) { village.showEquipmentHelp(false); }
+                else if (x >= 740 && x <= 775 && y >= 245 && y <= 295) { village.showEquipmentHelp(true); }
+            }
+        }
+    };
+    const auto handlePointerUp = [&](float x, float y, bool& timingResetOut) {
+        if (keyMapUi.open) { return; }
+        if ((appScene == AppScene::Entry) && entryOverlay != EntryOverlay::None) {
+            const int hit = overlayButtonAt(x, y);
+            if (hit == 1) { helpBrowser.prev(); }
+            else if (hit == 2) { helpBrowser.next(); }
+            else if (hit == 3) { helpBrowser.close(); entryOverlay = EntryOverlay::None; }
+            return;
+        }
+        if ((appScene == AppScene::Entry)) {
+            const EntryButton* buttons = entryButtons();
+            int hitIndex = -1;
+            for (int i = 0; i < entryMenu.itemCount(); ++i) {
+                const SDL_Rect& hit = buttons[i].hit;
+                if (x >= hit.x && x < hit.x + hit.w && y >= hit.y && y < hit.y + hit.h) { hitIndex = i; break; }
+            }
+            if (entryPressed && hitIndex != -1 && hitIndex == entryPressedIndex && !pause.paused()) {
+                activateEntry(); timingResetOut = true;
+            }
+            entryPressed = false; entryPressedIndex = -1;
+        }
     };
     while (running && host::pump()) {
         const Uint64 now = SDL_GetPerformanceCounter();
@@ -4083,169 +5139,35 @@ int main(int argc, char** argv) {
                 pause.foreground = event.type == SDL_APP_DIDENTERFOREGROUND;
                 clock.reset(); input.clear(); timingReset = true;
             }
-            if (keyMapUi.open) {
-                if (event.type == SDL_MOUSEBUTTONDOWN && event.button.button == SDL_BUTTON_LEFT) {
-                    float x = 0, y = 0; SDL_RenderWindowToLogical(renderer, event.button.x, event.button.y, &x, &y);
-                    handleKeyMapMouseDown(x, y, controller, saveBase, keymap, keyMapUi, entryOverlay);
-                    clock.reset(); input.clear(); timingReset = true;
-                    continue;
-                }
-                if (event.type == SDL_MOUSEBUTTONUP || event.type == SDL_MOUSEMOTION) { continue; }
-            }
-            if (event.type == SDL_MOUSEBUTTONDOWN && event.button.button == SDL_BUTTON_LEFT && pause.paused()) {
-                float x = 0, y = 0; SDL_RenderWindowToLogical(renderer, event.button.x, event.button.y, &x, &y);
-                if (x >= 280 && x < 450 && y >= 306 && y < 330) {
-                    openKeyMapOverlay(controller, keyMapUi);
-                } else {
-                    pause.resume();
-                }
-                clock.reset(); input.clear(); timingReset = true;
-                continue;
-            }
-            // fightMain.keyDownmethod with overMc present: while the defeat
-            // board plays the input is swallowed, and the first new key press
-            // after its last frame leaves the fight. A held key does not count
-            // (the original only reacts to KEY_DOWN).
-            if (gameOver.active) {
-                const bool pressed = (event.type == SDL_KEYDOWN && !event.key.repeat) ||
-                    event.type == SDL_MOUSEBUTTONDOWN ||
-                    (event.type == SDL_CONTROLLERBUTTONDOWN && controller);
-                if (pressed && gameOver.finished && !pause.paused()) {
-                    if (returnVillageAfterDefeat()) { timingReset = true; }
-                    else { std::fprintf(stderr, "Defeat return failed; staying on the defeat board\n"); }
-                }
-                continue;
-            }
-            if (event.type == SDL_MOUSEBUTTONDOWN && event.button.button == SDL_BUTTON_LEFT &&
-                !(appScene == AppScene::Entry) && !(appScene == AppScene::RoleSelect) && !pause.paused() && battle.sourceScene() && bagAssets.ready) {
-                float x = 0, y = 0; SDL_RenderWindowToLogical(renderer, event.button.x, event.button.y, &x, &y);
-                // stateBoard1.bagBtn on the HUD; the original close button in
-                // the knapsack title bar closes the overlay.
-                const bool hudBag = x >= 232 && x < 312 && y >= 38 && y < 72;
-                const bool closeButton = bag.open && bag.mode == 0 && x >= 748 && x < 778 && y >= 104 && y < 132;
-                if (bag.open ? (closeButton || hudBag) : hudBag) {
-                    // The bag is an overlay above the GoodsConsolidate NPC
-                    // panel; closing it returns to that panel, not the world.
-                    bag.open = !bag.open; bag.mode = 0; bag.notice.clear(); bag.noticeTicks = 0;
-                    clock.reset(); input.clear(); timingReset = true;
-                    continue;
-                }
-            }
-            if (event.type == SDL_MOUSEMOTION && (appScene == AppScene::Entry) && entryOverlay == EntryOverlay::None && !pause.paused()) {
+            if (event.type == SDL_MOUSEMOTION) {
                 float x = 0, y = 0; SDL_RenderWindowToLogical(renderer, event.motion.x, event.motion.y, &x, &y);
-                const EntryButton* buttons = entryButtons();
-                for (int i = 0; i < entryMenu.itemCount(); ++i) {
-                    const SDL_Rect& hit = buttons[i].hit;
-                    if (x >= hit.x && x < hit.x + hit.w && y >= hit.y && y < hit.y + hit.h) { entryMenu.setSelection(i); break; }
-                }
-            }
-            if (event.type == SDL_MOUSEBUTTONDOWN && event.button.button == SDL_BUTTON_LEFT && (appScene == AppScene::Entry) && entryOverlay == EntryOverlay::None && !pause.paused()) {
-                float x = 0, y = 0; SDL_RenderWindowToLogical(renderer, event.button.x, event.button.y, &x, &y);
-                const EntryButton* buttons = entryButtons();
-                entryPressed = false; entryPressedIndex = -1;
-                for (int i = 0; i < entryMenu.itemCount(); ++i) {
-                    const SDL_Rect& hit = buttons[i].hit;
-                    if (x >= hit.x && x < hit.x + hit.w && y >= hit.y && y < hit.y + hit.h) {
-                        entryMenu.setSelection(i); entryPressed = true; entryPressedIndex = i; break;
-                    }
-                }
+                handlePointerMotion(x, y);
                 continue;
             }
-            if (event.type == SDL_MOUSEBUTTONUP && event.button.button == SDL_BUTTON_LEFT &&
-                (appScene == AppScene::Entry) && entryOverlay != EntryOverlay::None) {
+            if (event.type == SDL_MOUSEBUTTONDOWN && event.button.button == SDL_BUTTON_LEFT) {
                 float x = 0, y = 0; SDL_RenderWindowToLogical(renderer, event.button.x, event.button.y, &x, &y);
-                const int hit = overlayButtonAt(x, y);
-                if (hit == 1) { helpBrowser.prev(); }
-                else if (hit == 2) { helpBrowser.next(); }
-                else if (hit == 3) { helpBrowser.close(); entryOverlay = EntryOverlay::None; }
+                handlePointerDown(x, y, timingReset);
                 continue;
             }
-            if (event.type == SDL_MOUSEBUTTONUP && event.button.button == SDL_BUTTON_LEFT && (appScene == AppScene::Entry)) {
+            if (event.type == SDL_MOUSEBUTTONUP && event.button.button == SDL_BUTTON_LEFT) {
                 float x = 0, y = 0; SDL_RenderWindowToLogical(renderer, event.button.x, event.button.y, &x, &y);
-                const EntryButton* buttons = entryButtons();
-                int hitIndex = -1;
-                for (int i = 0; i < entryMenu.itemCount(); ++i) {
-                    const SDL_Rect& hit = buttons[i].hit;
-                    if (x >= hit.x && x < hit.x + hit.w && y >= hit.y && y < hit.y + hit.h) { hitIndex = i; break; }
-                }
-                if (entryPressed && hitIndex != -1 && hitIndex == entryPressedIndex && !pause.paused()) {
-                    activateEntry(); timingReset = true;
-                }
-                entryPressed = false; entryPressedIndex = -1;
+                handlePointerUp(x, y, timingReset);
                 continue;
             }
-            if (event.type == SDL_MOUSEBUTTONDOWN && event.button.button == SDL_BUTTON_LEFT && (appScene == AppScene::RoleSelect) && !pause.paused()) {
-                float x = 0, y = 0; SDL_RenderWindowToLogical(renderer, event.button.x, event.button.y, &x, &y);
-                if (y >= 143 && y <= 243 && x >= 663 && x < 758) { role.setFemale(false); }
-                else if (y >= 143 && y <= 243 && x >= 803 && x < 898) { role.setFemale(true); }
-                else if (y >= 262 && y <= 328 && x >= 636 && x < 930) { role.setAppearance(std::clamp(int((x - 640) / 75) + 1, 1, 4)); }
-                else if (y >= 340 && y <= 406 && x >= 636 && x < 704) { role.setMage(false); }
-                else if (y >= 340 && y <= 406 && x >= 711 && x < 779) { role.setMage(true); }
-                else if (y >= 500 && y <= 545 && x >= 690 && x <= 880) { timingReset |= confirmRole(); }
+            if (event.type == SDL_FINGERMOTION) {
+                float x = 0, y = 0; fingerToLogical(renderer, window, event.tfinger.x, event.tfinger.y, x, y);
+                handlePointerMotion(x, y);
                 continue;
             }
-            if (event.type == SDL_MOUSEMOTION && (appScene == AppScene::Play) && village.view() == VillageView::Pet &&
-                battle.sourceScene() && !pause.paused()) {
-                float x = 0, y = 0; SDL_RenderWindowToLogical(renderer, event.motion.x, event.motion.y, &x, &y);
-                petPanel.hover = -1;
-                const auto& pets = battle.sourceScene()->pets();
-                for (std::size_t i = 0; i < pets.size() && i < std::size_t(kPetGridCapacity); ++i) {
-                    int cx = 0, cy = 0; petSlotCenter(int(i), cx, cy);
-                    if (x >= cx - kPetIconSize / 2 && x < cx + kPetIconSize / 2 &&
-                        y >= cy - kPetIconSize / 2 && y < cy + kPetIconSize / 2) {
-                        petPanel.hover = int(i); break;
-                    }
-                }
+            if (event.type == SDL_FINGERDOWN) {
+                float x = 0, y = 0; fingerToLogical(renderer, window, event.tfinger.x, event.tfinger.y, x, y);
+                handlePointerDown(x, y, timingReset);
                 continue;
             }
-            if (event.type == SDL_MOUSEBUTTONDOWN && event.button.button == SDL_BUTTON_LEFT && !(appScene == AppScene::Entry) && !pause.paused() && village.view() == VillageView::Map) {
-                float x = 0, y = 0; SDL_RenderWindowToLogical(renderer, event.button.x, event.button.y, &x, &y);
-                // bigmapdealer adds MOUSE_DOWN to each visible btnN clip, so the
-                // hit area is the button art itself. Later clips sit on top, so
-                // test the highest map id first like the Flash display list.
-                for (int i = kMapButtonCount - 1; i >= 0; --i) {
-                    const SDL_Rect& box = mapButtons.boxes[std::size_t(i)];
-                    if (box.w <= 0 || !hasMapId(unlockedMaps, i + 1)) { continue; }
-                    const int px = int(x), py = int(y);
-                    if (px < box.x || py < box.y || px >= box.x + box.w || py >= box.y + box.h) { continue; }
-                    const auto& mask = mapButtons.hitMasks[std::size_t(i)];
-                    const std::size_t bit = std::size_t(py) * std::size_t(mapButtons.maskWidths[std::size_t(i)]) + std::size_t(px);
-                    if (mask.empty() || !(mask[bit / 32] & (std::uint32_t(1) << (bit % 32)))) { continue; }
-                    std::string levelFile, nearFile, farFile;
-                    if (levelImplemented(i + 1) && levelAssetPaths(i + 1, levelFile, nearFile, farFile)) {
-                        timingReset |= enterLevel(i + 1);
-                    } else { std::printf("map_unimplemented=%d\n", i + 1); }
-                    break;
-                }
-            }
-            if (event.type == SDL_MOUSEBUTTONDOWN && event.button.button == SDL_BUTTON_LEFT && !(appScene == AppScene::Entry) && !pause.paused() &&
-                (village.view() == VillageView::Pet || village.view() == VillageView::Equipment)) {
-                float x = 0, y = 0; SDL_RenderWindowToLogical(renderer, event.button.x, event.button.y, &x, &y);
-                if (x >= 725 && x <= 757 && y >= 150 && y <= 182) { village.close(); petPanel = {}; }
-                else if (village.view() == VillageView::Pet) {
-                    SourceScene* scene = battle.sourceScene();
-                    if (scene) {
-                        const auto& pets = scene->pets();
-                        const int workX = kPetPanelX + kPetWorkButtonX, workY = kPetPanelY + kPetWorkButtonY;
-                        int hit = -1;
-                        for (std::size_t i = 0; i < pets.size() && i < std::size_t(kPetGridCapacity); ++i) {
-                            int cx = 0, cy = 0; petSlotCenter(int(i), cx, cy);
-                            if (x >= cx - kPetIconSize / 2 && x < cx + kPetIconSize / 2 &&
-                                y >= cy - kPetIconSize / 2 && y < cy + kPetIconSize / 2) { hit = int(i); break; }
-                        }
-                        if (hit >= 0) { petPanel.selected = hit; petPanel.hover = hit; }
-                        else if (petPanel.selected >= 0 && x >= workX && x < workX + 50 && y >= workY && y < workY + 23) {
-                            petToggleWork();
-                        } else if (x >= kPetPanelX && x < kPetPanelX + 606 && y >= kPetPanelY && y < kPetPanelY + 333) {
-                            petPanel.selected = -1;
-                        }
-                    }
-                }
-                else if (village.view() == VillageView::Equipment) {
-                    if (y >= 207 && y <= 234 && x >= 174 && x <= 365) { village.selectEquipmentTab(int(x - 174) / 64); }
-                    else if (x >= 740 && x <= 775 && y >= 200 && y <= 245) { village.showEquipmentHelp(false); }
-                    else if (x >= 740 && x <= 775 && y >= 245 && y <= 295) { village.showEquipmentHelp(true); }
-                }
+            if (event.type == SDL_FINGERUP) {
+                float x = 0, y = 0; fingerToLogical(renderer, window, event.tfinger.x, event.tfinger.y, x, y);
+                handlePointerUp(x, y, timingReset);
+                continue;
             }
             if (event.type == SDL_TEXTINPUT && (appScene == AppScene::RoleSelect) && !pause.paused()) {
                 std::string candidate = roleName + event.text.text;
@@ -4253,16 +5175,32 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (event.type == SDL_KEYDOWN && !event.key.repeat) {
+                if (!smokeFrames) { gamepadMode = false; }
                 const auto key = event.key.keysym.scancode == SDL_SCANCODE_UNKNOWN ?
                     SDL_GetScancodeFromKey(event.key.keysym.sym) : event.key.keysym.scancode;
-                if (keyMapUi.open) {
-                    handleKeyMapKeyDown(int(key), controller, saveBase, keymap, keyMapUi, entryOverlay);
+                if (saveAccUi.open) {
+                    handleSaveAccountKeyDown(int(key));
                     clock.reset(); input.clear(); timingReset = true;
                     continue;
                 }
-                if (pause.paused() && key == SDL_SCANCODE_TAB) {
-                    openKeyMapOverlay(controller, keyMapUi);
+                if (keyMapUi.open) {
+                    handleKeyMapKeyDown(int(key), controller, saveBase, keymap, keyMapUi, entryOverlay, settings.language);
                     clock.reset(); input.clear(); timingReset = true;
+                    continue;
+                }
+                if (settingsUi.open) {
+                    handleSettingsKeyDown(int(key), timingReset);
+                    clock.reset(); input.clear(); timingReset = true;
+                    continue;
+                }
+                if (key == SDL_SCANCODE_F1 || key == SDL_SCANCODE_F10) {
+                    openSettingsOverlay(appScene == AppScene::Play);
+                    timingReset = true;
+                    continue;
+                }
+                if (pause.paused() && key == SDL_SCANCODE_TAB) {
+                    openSettingsOverlay(true);
+                    timingReset = true;
                     continue;
                 }
                 if ((appScene == AppScene::Entry) && entryOverlay == EntryOverlay::Help && !pause.paused()) {
@@ -4389,9 +5327,27 @@ int main(int argc, char** argv) {
             }
             if (event.type == SDL_CONTROLLERBUTTONDOWN && controller &&
                 SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(controller)) == event.cbutton.which) {
+                gamepadMode = true;
                 const auto button = event.cbutton.button;
+                if (gameOver.active) {
+                    if (gameOver.finished && !pause.paused()) {
+                        if (returnVillageAfterDefeat()) { timingReset = true; }
+                        else { std::fprintf(stderr, "Defeat return failed; staying on the defeat board\n"); }
+                    }
+                    continue;
+                }
+                if (saveAccUi.open) {
+                    handleSaveAccountPadCode(int(button));
+                    clock.reset(); input.clear(); timingReset = true;
+                    continue;
+                }
                 if (keyMapUi.open) {
-                    handleKeyMapPadCode(int(button), controller, saveBase, keymap, keyMapUi, entryOverlay);
+                    handleKeyMapPadCode(int(button), controller, saveBase, keymap, keyMapUi, entryOverlay, settings.language);
+                    clock.reset(); input.clear(); timingReset = true;
+                    continue;
+                }
+                if (settingsUi.open) {
+                    handleSettingsPadCode(int(button), timingReset);
                     clock.reset(); input.clear(); timingReset = true;
                     continue;
                 }
@@ -4403,24 +5359,52 @@ int main(int argc, char** argv) {
             const bool zr = SDL_GameControllerGetAxis(controller, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 16000;
             if (keyMapUi.open) {
                 if (zl && !keyMapUi.prevZl) {
-                    handleKeyMapPadCode(padcode::kTriggerLeft, controller, saveBase, keymap, keyMapUi, entryOverlay);
+                    handleKeyMapPadCode(padcode::kTriggerLeft, controller, saveBase, keymap, keyMapUi, entryOverlay, settings.language);
                     clock.reset(); input.clear(); timingReset = true;
                 }
                 if (zr && !keyMapUi.prevZr) {
-                    handleKeyMapPadCode(padcode::kTriggerRight, controller, saveBase, keymap, keyMapUi, entryOverlay);
+                    handleKeyMapPadCode(padcode::kTriggerRight, controller, saveBase, keymap, keyMapUi, entryOverlay, settings.language);
                     clock.reset(); input.clear(); timingReset = true;
                 }
                 keyMapUi.prevZl = zl;
                 keyMapUi.prevZr = zr;
-            } else {
-                if (zl && !input.prevZl) { handlePlayPadCode(padcode::kTriggerLeft, timingReset); }
-                if (zr && !input.prevZr) { handlePlayPadCode(padcode::kTriggerRight, timingReset); }
+            } else if (!gameOver.active && !settingsUi.open && !saveAccUi.open) {
+                if (zl && !input.prevZl) { gamepadMode = true; handlePlayPadCode(padcode::kTriggerLeft, timingReset); }
+                if (zr && !input.prevZr) { gamepadMode = true; handlePlayPadCode(padcode::kTriggerRight, timingReset); }
             }
             input.prevZl = zl;
             input.prevZr = zr;
+
+            int stepX = 0, stepY = 0;
+            const bool menuStickActive = saveAccUi.open || keyMapUi.open || settingsUi.open ||
+                appScene != AppScene::Play || pause.paused() || bag.open || village.view() != VillageView::World;
+            if (menuStickActive && !gameOver.active) {
+                stickNav.poll(controller, stepX, stepY);
+                if (stepX != 0 || stepY != 0) {
+                    gamepadMode = true;
+                    const int xBtn = stepX < 0 ? SDL_CONTROLLER_BUTTON_DPAD_LEFT : SDL_CONTROLLER_BUTTON_DPAD_RIGHT;
+                    const int yBtn = stepY < 0 ? SDL_CONTROLLER_BUTTON_DPAD_UP : SDL_CONTROLLER_BUTTON_DPAD_DOWN;
+                    if (saveAccUi.open) {
+                        if (stepY != 0) { handleSaveAccountPadCode(yBtn); }
+                        if (stepX != 0) { handleSaveAccountPadCode(xBtn); }
+                    } else if (keyMapUi.open) {
+                        if (stepY != 0) { handleKeyMapPadCode(yBtn, controller, saveBase, keymap, keyMapUi, entryOverlay, settings.language); }
+                        if (stepX != 0) { handleKeyMapPadCode(xBtn, controller, saveBase, keymap, keyMapUi, entryOverlay, settings.language); }
+                    } else if (settingsUi.open) {
+                        if (stepY != 0) { handleSettingsPadCode(yBtn, timingReset); }
+                        if (stepX != 0) { handleSettingsPadCode(xBtn, timingReset); }
+                    } else {
+                        if (stepY != 0) { handlePlayPadCode(yBtn, timingReset); }
+                        if (stepX != 0) { handlePlayPadCode(xBtn, timingReset); }
+                    }
+                    clock.reset(); input.clear(); timingReset = true;
+                }
+            } else {
+                stickNav.reset();
+            }
         }
         const Uint64 updateStart = SDL_GetPerformanceCounter();
-        if (!pause.paused() && !keyMapUi.open && !bag.open && running && !(appScene == AppScene::Entry) && !(appScene == AppScene::RoleSelect)) {
+        if (!pause.paused() && !keyMapUi.open && !settingsUi.open && !saveAccUi.open && !bag.open && running && !(appScene == AppScene::Entry) && !(appScene == AppScene::RoleSelect)) {
             clock.addElapsed(smokeFrames ? 1.0 / kLogicHz : timingReset ? 0.0 : elapsed);
             while (clock.consumeTick()) {
                 InputFrame frame = input.consume(controller, keymap);
@@ -4689,31 +5673,50 @@ int main(int argc, char** argv) {
             }
         } else if ((appScene == AppScene::Entry)) {
             if (entryOverlay == EntryOverlay::Help) {
-                drawHelpOverlay(renderer, entryAssets, helpBrowser, uiFont);
+                drawHelpOverlay(renderer, entryAssets, helpBrowser, uiFont, gamepadMode);
             } else if (entryOverlay == EntryOverlay::Maker) {
-                drawMakerOverlay(renderer, entryAssets, uiFont);
+                drawMakerOverlay(renderer, entryAssets, uiFont, gamepadMode);
             } else {
                 const int pageIndex = entryPageIndex();
-                const char* footer = pageIndex == 0 ? "UP DOWN ENTER TO CHOOSE  ESC TO EXIT" :
-                                     pageIndex == 1 ? "ENTER NEW GAME  ESC BACK" : "ENTER TO CHOOSE  ESC BACK";
+                const char* footer = gamepadMode
+                    ? (pageIndex == 0
+                           ? trText(settings.language,
+                                    "十字键/摇杆 选择   A 确定   + 打开设置与多账号存档   支持触屏点击",
+                                    "D-Pad/Stick: Move   A: Select   +: Settings & Saves   Touch Ready")
+                           : pageIndex == 1
+                                 ? trText(settings.language, "A 开始新游戏   B 返回   + 设置", "A: New Game   B: Back   +: Settings")
+                                 : trText(settings.language, "A 选择   B 返回   + 设置", "A: Select   B: Back   +: Settings"))
+                    : (pageIndex == 0 ? trText(settings.language,
+                                               "上下选择 Enter确认  F1 设置与多账号存档  ESC 退出",
+                                               "UP DOWN ENTER TO CHOOSE   F1 SETTINGS   ESC TO EXIT")
+                       : pageIndex == 1 ? trText(settings.language, "Enter 新开游戏  F1 设置  ESC 返回", "ENTER NEW GAME   F1 SETTINGS   ESC BACK")
+                                        : trText(settings.language, "Enter 选择  F1 设置  ESC 返回", "ENTER TO CHOOSE   F1 SETTINGS   ESC BACK"));
                 drawEntryMenu(renderer, entryAssets, pageIndex, entryButtons(), entryMenu.itemCount(), entryMenu.selection(),
-                              entryPressed, footer, entryNoticeFrames, entryNotice);
+                              entryPressed, footer, entryNoticeFrames, entryNotice, uiFont, gamepadMode);
             }
         } else if ((appScene == AppScene::RoleSelect)) {
             stepRolePreview(previewMotion, (role.female() ? 2 : 0) + (role.mage() ? 1 : 0));
             drawRoleSelection(renderer, roleUi[0], rolePreviews, roleChoice, role, previewMotion, uiFont, roleName, true,
-                              entryNotice, entryNoticeFrames);
+                              entryNotice, entryNoticeFrames, gamepadMode, roleCursor);
         }
-        else { draw(renderer, characterFrames, enemySheets, enemySheetsFlipped, background, farBackground, battle, previous, previousCamera, smokeFrames ? 1.0 : clock.alpha(), pause, village, ui, mapButtons.buttons, mapButtonState, unlockedMaps, npcPanels, finish, progress, progressError, hud, uiFont, comboHits, comboAlpha, roleChoice, headIcon, skillEffects, lightAssets, wordAssets, itemAssets, petBattle, petTip, bossAssets, bossBoard); }
+        else { draw(renderer, characterFrames, enemySheets, enemySheetsFlipped, background, farBackground, battle, previous, previousCamera, smokeFrames ? 1.0 : clock.alpha(), pause, village, ui, mapButtons.buttons, mapButtonState, unlockedMaps, npcPanels, finish, progress, progressError, hud, uiFont, comboHits, comboAlpha, roleChoice, headIcon, skillEffects, lightAssets, wordAssets, itemAssets, petBattle, petTip, bossAssets, bossBoard, gamepadMode, currentMapSelectedId()); }
         if (appScene == AppScene::Play && village.view() == VillageView::Pet && battle.sourceScene() &&
             battle.sourceScene()->level().id() == 0) {
             drawPetPanel(renderer, npcPanels[0], petAssets, petPanel, battle.sourceScene(), uiFont);
         }
         if (bag.noticeTicks > 0) { --bag.noticeTicks; }
         if (bag.open && !(appScene == AppScene::Entry) && !(appScene == AppScene::RoleSelect) && battle.sourceScene()) {
-            drawBag(renderer, bagAssets, bag, *battle.sourceScene(), uiFont);
+            drawBag(renderer, bagAssets, bag, *battle.sourceScene(), uiFont, gamepadMode);
         }
-        if (keyMapUi.open) { drawKeyMapOverlay(renderer, keymap, keyMapUi, uiFont); }
+        if (settingsUi.open) {
+            drawSettingsOverlay(renderer, settingsUi, settings, saveRepo, appScene,
+                                gamepadMode, audio.muted(), uiFont);
+        }
+        if (saveAccUi.open) {
+            drawSaveAccountOverlay(renderer, saveAccUi, saveRepo, settings.language,
+                                   sessionStarted && battle.sourceScene() != nullptr, uiFont);
+        }
+        if (keyMapUi.open) { drawKeyMapOverlay(renderer, keymap, keyMapUi, uiFont, settings.language); }
         drawGameOver(renderer, overBoard, gameOver, uiFont);
         if (captureWinPath && !capturedWin && battle.sourceScene() && battle.sourceScene()->campaign() && battle.sourceScene()->winFrames() == 30) {
             capturedWin = capture(renderer, captureWinPath);

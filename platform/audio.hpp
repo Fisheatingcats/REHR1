@@ -72,6 +72,7 @@ public:
         }
         SDL_UnlockAudioDevice(device_);
     }
+    bool muted() const { return muted_; }
     void toggleMute() {
         if (!device_) { return; }
         SDL_LockAudioDevice(device_); muted_ = !muted_; SDL_UnlockAudioDevice(device_);

@@ -2,6 +2,9 @@
 /build-switch/
 /dist/
 /target/
+
+# PC build directory (CMake/Ninja, regenerated)
+/build-pc/
 /hero-road.elf
 /hero-road.map
 /hero-road.nacp

@@ -9,6 +9,9 @@
 #include "game/save_game.hpp"
 #include "game/map_progress.hpp"
 #include "game/input_mapping.hpp"
+#include "game/settings.hpp"
+#include "game/save_compress.hpp"
+#include "game/save_repository.hpp"
 #include "platform/audio_limit.hpp"
 
 #include <cstdio>
@@ -349,6 +352,97 @@ int main(int argc, char** argv) {
     check(keymap.matchesKey(BindAction::Jump, 44) && keymap.binding(BindAction::Skill).pad == padcode::kButtonY,
           "resetDefaults restores original bindings");
 
-    std::printf("PASS: 7200-tick replay hash=%016llx; collision, combat, clock, entry menu, keymap\n",
+    // 持久化设置：默认简体中文、英中切换与防篡改校验。
+    SettingsConfig cfg;
+    check(cfg.language == AppLanguage::ZhCn, "settings default to simplified chinese");
+    cfg.language = AppLanguage::EnUs;
+    const std::string encodedCfg = cfg.serialize();
+    SettingsConfig decodedCfg;
+    check(decodedCfg.parse(encodedCfg) && decodedCfg.language == AppLanguage::EnUs,
+          "settings roundtrip preserves language selection");
+    std::string tamperedCfg = encodedCfg;
+    tamperedCfg.back() = tamperedCfg.back() == '0' ? '1' : '0';
+    check(!decodedCfg.parse(tamperedCfg) && decodedCfg.language == AppLanguage::EnUs,
+          "tampered settings fail checksum without corrupting loaded config");
+    std::string cfgPath = settingsPathForSaveBase(testKeymapBase);
+    std::remove(cfgPath.c_str());
+    check(saveSettings(testKeymapBase, cfg), "saveSettings writes settings file");
+    SettingsConfig diskCfg;
+    check(loadSettings(testKeymapBase, diskCfg) && diskCfg.language == AppLanguage::EnUs,
+          "loadSettings restores saved language");
+    std::remove(cfgPath.c_str());
+    cfg.resetDefaults();
+    check(cfg.language == AppLanguage::ZhCn, "settings resetDefaults restores ZhCn");
+
+    // HRLZ 存档压缩：典型存档压缩体积明显缩小且防损坏校验有效。
+    SaveGame sampleSave;
+    sampleSave.mage = true;
+    sampleSave.level = 14;
+    sampleSave.experience = 4200;
+    sampleSave.hp = 520;
+    sampleSave.mp = 180;
+    sampleSave.level1Cleared = true;
+    sampleSave.female = true;
+    sampleSave.appearance = 3;
+    sampleSave.maps = {1, 2, 3, 4};
+    for (int i = 0; i < 6; ++i) {
+        sampleSave.bag.push_back(SavedEquipment{301 + i, i % 3, {1, 2, 3}});
+    }
+    const std::string rawSaveText = savePayload(sampleSave);
+    std::string packedSave;
+    CompressStats cstats;
+    packSaveBytes(rawSaveText, packedSave, &cstats);
+    check(cstats.codec == SaveCodec::Lzss && packedSave.size() < rawSaveText.size(),
+          "HRLZ LZSS compresses structured save payload");
+    std::string unpackedSave;
+    CompressStats ustats;
+    check(unpackSaveBytes(packedSave, unpackedSave, &ustats) && unpackedSave == rawSaveText,
+          "HRLZ unpack restores exact payload");
+    std::string corruptPacked = packedSave;
+    corruptPacked.back() ^= 0xFF;
+    check(!unpackSaveBytes(corruptPacked, unpackedSave), "corrupted HRLZ fails checksum");
+
+    // 多账号映射表与压缩 SD 目录存档仓储验证。
+    const std::string repoRoot = "./core-repo-test-saves";
+    std::error_code repoEc;
+    std::filesystem::remove_all(repoRoot, repoEc);
+    {
+        SaveRepository repo(repoRoot);
+        check(repo.initialize(nullptr), "SaveRepository initializes default mapping table");
+        check(repo.table().accounts.size() == 1 && repo.table().activeAccountId == "acc_0001",
+              "initial mapping table has default acc_0001");
+        CompressStats s1;
+        SaveGame acc1Save = sampleSave;
+        check(repo.saveActive(acc1Save, "一号主线", &s1), "saveActive writes compressed slot_01");
+        check(s1.codec == SaveCodec::Lzss && std::filesystem::exists(repo.resolveSlotFullPath("acc_0001", "slot_01")),
+              "slot_01.hrz exists on disk via mapping table");
+        const std::string acc2 = repo.createAccount("法师小号", true);
+        check(acc2 == "acc_0002" && repo.table().activeAccountId == "acc_0002",
+              "createAccount allocates acc_0002 directory and updates mapping table");
+        SaveGame acc2Save;
+        acc2Save.mage = true;
+        acc2Save.level = 3;
+        acc2Save.hp = 140;
+        check(repo.saveActive(acc2Save, "二号开荒"), "saveActive writes acc_0002 compressed save");
+        const std::string slot2 = repo.createSlot("acc_0001", "备份槽位", true);
+        check(slot2 == "slot_02", "createSlot allocates slot_02 under acc_0001");
+
+        // 重新从磁盘 accounts.map 恢复验证持久化映射与解压读取。
+        SaveRepository reloaded(repoRoot);
+        check(reloaded.initialize(nullptr), "reloaded SaveRepository parses accounts.map");
+        check(reloaded.table().accounts.size() == 2, "reloaded mapping table preserves 2 accounts");
+        SaveGame readBack1, readBack2;
+        check(reloaded.loadSlot("acc_0001", "slot_01", readBack1) == SaveRead::Valid &&
+              readBack1.level == 14 && readBack1.bag.size() == 6,
+              "loadSlot decompresses acc_0001 slot_01 intact");
+        check(reloaded.loadSlot("acc_0002", "slot_01", readBack2) == SaveRead::Valid &&
+              readBack2.level == 3 && readBack2.hp == 140,
+              "loadSlot decompresses acc_0002 slot_01 intact");
+        check(reloaded.loadSlot("acc_0001", "slot_02", readBack1) == SaveRead::Missing,
+              "unused slot_02 reports Missing cleanly");
+    }
+    std::filesystem::remove_all(repoRoot, repoEc);
+
+    std::printf("PASS: 7200-tick replay hash=%016llx; collision, combat, clock, entry menu, keymap, settings, multi-save\n",
                 static_cast<unsigned long long>(first.stateHash()));
 }

@@ -29,7 +29,7 @@ export LIBPATHS := -L$(PORTLIBS)/lib -L$(LIBNX)/lib
 export OFILES := battle.o level.o source_scene.o sdl_main.o font.o resource_pack.o host.o
 export LD := $(CXX)
 export ROMFS := $(abspath $(ROMFS))
-export NROFLAGS := --icon=$(LIBNX)/default_icon.jpg --nacp=$(OUTPUT).nacp --romfsdir=$(ROMFS)
+export NROFLAGS := --icon=$(TOPDIR)/packaging/icon.jpg --nacp=$(OUTPUT).nacp --romfsdir=$(ROMFS)
 
 .PHONY: all $(BUILD)
 all: $(BUILD)

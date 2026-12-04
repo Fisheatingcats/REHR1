@@ -99,6 +99,7 @@ bool initialize() {
     const bool switchDir = sdMounted && ensureDirectory("sdmc:/switch");
     const bool appDir = sdMounted && ensureDirectory("sdmc:/switch/hero-road");
     const bool saveDir = sdMounted && ensureDirectory("sdmc:/switch/hero-road/save");
+    const bool savesDir = sdMounted && ensureDirectory("sdmc:/switch/hero-road/saves");
     if (openBootLog()) {
         std::fprintf(bootLog, "=== 勇者之路启动日志 ===\n");
         std::fprintf(bootLog, "应用版本 0.1.0\n");
@@ -106,6 +107,7 @@ bool initialize() {
         std::fprintf(bootLog, "sdmc:/switch 目录=%s\n", switchDir ? "OK" : "失败");
         std::fprintf(bootLog, "sdmc:/switch/hero-road 目录=%s\n", appDir ? "OK" : "失败");
         std::fprintf(bootLog, "sdmc:/switch/hero-road/save 目录=%s\n", saveDir ? "OK" : "失败");
+        std::fprintf(bootLog, "sdmc:/switch/hero-road/saves 目录=%s\n", savesDir ? "OK" : "失败");
         std::fflush(bootLog);
     }
     tryMountRomFs();
@@ -118,6 +120,67 @@ bool initialize() {
  * @return 仍需运行返回 true；用户退出或进入睡眠切换时返回 false。
  */
 bool pump() { return appletMainLoop(); }
+
+/**
+ * 弹出 Switch 系统软键盘编辑 UTF-8 文本（如角色名）。
+ * @param title 软键盘标题提示。
+ * @param inOut 输入初始文本；确认后更新为输入结果。
+ * @param maxLength 最大字符长度。
+ * @return 用户确认并输出非空文本返回 true。
+ */
+bool promptText(const char* title, std::string& inOut, int maxLength) {
+    SwkbdConfig kbd{};
+    if (R_FAILED(swkbdCreate(&kbd, 0))) { return false; }
+    swkbdConfigMakePresetUserName(&kbd);
+    if (title && *title) { swkbdConfigSetHeaderText(&kbd, title); }
+    if (!inOut.empty()) { swkbdConfigSetInitialText(&kbd, inOut.c_str()); }
+    swkbdConfigSetStringLenMax(&kbd, maxLength > 0 ? u32(maxLength) : 14u);
+    char buffer[128]{};
+    const Result rc = swkbdShow(&kbd, buffer, sizeof(buffer));
+    swkbdClose(&kbd);
+    if (R_FAILED(rc) || buffer[0] == '\0') { return false; }
+    inOut = buffer;
+    return true;
+}
+
+/**
+ * 递归创建 sdmc:/ 或常规目录树。
+ * @param path 目标目录路径。
+ * @return 创建成功或已存在返回 true。
+ */
+bool ensureDirTree(const char* path) {
+    if (!path || !*path) { return false; }
+    std::string cur(path);
+    while (cur.size() > 1 && cur.back() == '/') { cur.pop_back(); }
+    if (cur.empty()) { return false; }
+    std::size_t pos = 0;
+    if (cur.rfind("sdmc:/", 0) == 0) {
+        pos = 6;
+    } else if (cur[0] == '/') {
+        pos = 1;
+    }
+    while (pos <= cur.size()) {
+        const std::size_t slash = cur.find('/', pos);
+        const std::string sub = slash == std::string::npos ? cur : cur.substr(0, slash);
+        if (!sub.empty() && sub != "sdmc:" && !ensureDirectory(sub.c_str())) { return false; }
+        if (slash == std::string::npos) { break; }
+        pos = slash + 1;
+    }
+    return true;
+}
+
+/**
+ * 提交 SD 卡文件系统日志与元数据，确保断电前落盘（参考 Switch persistence 规范）。
+ * @param path 触发提交的文件或目录路径。
+ * @return 提交成功返回 true。
+ */
+bool commitStorage(const char* path) {
+    if (!path) { return false; }
+    if (std::string(path).rfind("sdmc:/", 0) == 0 || std::string(path).find(':') == std::string::npos) {
+        return R_SUCCEEDED(fsdevCommitDevice("sdmc"));
+    }
+    return true;
+}
 
 /**
  * 写入退出阶段日志并释放资源；可重复调用。

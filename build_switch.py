@@ -146,7 +146,10 @@ def main() -> int:
         raise SystemExit("Invalid NSO0 header")
     run([str(SDK / "tools/bin/npdmtool"), str(ROOT / "packaging/npdm.json"), str(exefs / "main.npdm")], env=env)
 
-    shutil.copyfile(SDK / "libnx/default_icon.jpg", control / "icon_AmericanEnglish.dat")
+    icon_src = ROOT / "packaging/icon.jpg"
+    if not icon_src.is_file():
+        icon_src = SDK / "libnx/default_icon.jpg"
+    shutil.copyfile(icon_src, control / "icon_AmericanEnglish.dat")
     build_nacp(control / "control.nacp")
 
     # 3) 使用 hacBrewPack v3.05 打包（--noromfs --nologo，素材外置至 sdmc:/switch/hero-road/resources.bin）
