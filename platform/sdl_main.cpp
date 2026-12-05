@@ -3396,6 +3396,95 @@ int main(int argc, char** argv) {
         switchArguments.push_back(nullptr);
         argv = switchArguments.data();
     }
+#else
+    // PC 无参启动：在常见位置自动探测游戏资源包（dist/resources.bin）。
+    // 探测到 -> 注入与 Switch 安装版相同的默认资源参数（romfs:/hero-road/...
+    // 路径会被资源包按后缀匹配命中），玩家双击即进入正式主菜单；
+    // 找不到资源包 -> 保持纯引擎原型模式（矩形占位场景），供开发调试使用。
+    std::string pcResourcePack;
+    const char* packCandidates[] = {"dist/resources.bin", "../dist/resources.bin", "resources.bin"};
+    for (const char* candidate : packCandidates) {
+        std::FILE* probe = std::fopen(candidate, "rb");
+        if (probe) { std::fclose(probe); pcResourcePack = candidate; break; }
+    }
+    // 以下参数与 Switch 安装版逐项一致（缺 --save-base：PC 上没有 sdmc
+    // 存档体系，也不想要存档副作用）。
+    const char* pcDefaultArguments[] = {
+        "hero-road", "--campaign",
+        "--level", "romfs:/hero-road/village.yzlevel",
+        "--background", "romfs:/hero-road/village-background/near.bmp",
+        "--far-background", "romfs:/hero-road/far-background/far.bmp",
+        "--character-sheet", "romfs:/hero-road/warrior/character-sheet.bmp",
+        "--enemy-sheet", "romfs:/hero-road/enemies/l1/sheet.bmp",
+        "--enemy2-sheet", "romfs:/hero-road/enemies/l2/sheet.bmp",
+        "--enemy3-sheet", "romfs:/hero-road/enemies/l3/sheet.bmp",
+        "--enemies-dir", "romfs:/hero-road/enemies",
+        "--levels-dir", "romfs:/hero-road/levels",
+        "--village-ui", "romfs:/hero-road/ui-symbols",
+        "--npc-panels", "romfs:/hero-road/npc-panels",
+        "--pets-dir", "romfs:/hero-road/pets",
+        "--pet-battle-dir", "romfs:/hero-road/pets-battle",
+        "--finish-art", "romfs:/hero-road/finish",
+        "--sound-dir", "romfs:/hero-road/audio",
+        "--hud-ui", "romfs:/hero-road/hud",
+        "--skill-effects-dir", "romfs:/hero-road/skill-effects",
+        "--lights-dir", "romfs:/hero-road/lights",
+        "--word-dir", "romfs:/hero-road/words",
+        "--bag-dir", "romfs:/hero-road/bag",
+        "--items-dir", "romfs:/hero-road/items",
+        "--overboard-dir", "romfs:/hero-road/overboard",
+        "--font", "romfs:/fonts/ui.ttf",
+        "--return-level", "romfs:/hero-road/village.yzlevel",
+        "--return-background", "romfs:/hero-road/village-background/near.bmp",
+        "--next-level", "romfs:/hero-road/level1.yzlevel",
+        "--next-background", "romfs:/hero-road/background/near.bmp",
+        "--level2", "romfs:/hero-road/level2.yzlevel",
+        "--background2", "romfs:/hero-road/background2/near.bmp",
+        "--far-background2", "romfs:/hero-road/far-background2/far.bmp",
+        "--boss-dir", "romfs:/hero-road/boss",
+        "--entry-ui", "romfs:/hero-road/entry",
+        "--role-ui", "romfs:/hero-road/role-screen",
+        "--roles-dir", "romfs:/hero-road/roles",
+        "--resource-pack", nullptr // 占位:下面用探测到的路径填
+    };
+    // 只有"没有用户显式指定资源/玩法参数"时才注入默认参数。冒烟参数
+    // (--smoke-frames/--smoke-ticks/--capture 等)不影响资源装配,保留并
+    // 追加到默认参数后面,让无头验收也能走进菜单。
+    const bool hasUserSetup = [&]() {
+        for (int i = 1; i < argc; ++i) {
+            if (argv[i][0] != '-') { continue; } // 参数值,跳过
+            const bool debugOnly =
+                std::strcmp(argv[i], "--smoke-frames") == 0 ||
+                std::strcmp(argv[i], "--smoke-ticks") == 0 ||
+                std::strcmp(argv[i], "--capture") == 0 ||
+                std::strcmp(argv[i], "--capture-win") == 0 ||
+                std::strcmp(argv[i], "--replay") == 0 ||
+                std::strcmp(argv[i], "--smoke-entry") == 0 ||
+                std::strcmp(argv[i], "--smoke-netmenu") == 0 ||
+                std::strcmp(argv[i], "--smoke-continue") == 0 ||
+                std::strcmp(argv[i], "--smoke-help") == 0 ||
+                std::strcmp(argv[i], "--smoke-maker") == 0 ||
+                std::strcmp(argv[i], "--smoke-flow") == 0 ||
+                std::strcmp(argv[i], "--smoke-flow2") == 0;
+            if (!debugOnly) { return true; }
+        }
+        return false;
+    }();
+    std::vector<char*> pcArguments;
+    if (!pcResourcePack.empty() && !hasUserSetup) {
+        const int pcDefaultCount = int(sizeof(pcDefaultArguments) / sizeof(pcDefaultArguments[0]));
+        for (int i = 0; i < pcDefaultCount; ++i) {
+            const char* argument = pcDefaultArguments[i];
+            if (argument == nullptr) { pcArguments.push_back(const_cast<char*>(pcResourcePack.c_str())); }
+            else { pcArguments.push_back(const_cast<char*>(argument)); }
+        }
+        // 保留用户给的冒烟参数(--smoke-frames 等),使无头验收能正常收尾。
+        for (int i = 1; i < argc; ++i) { pcArguments.push_back(argv[i]); }
+        argc = static_cast<int>(pcArguments.size());
+        pcArguments.push_back(nullptr);
+        argv = pcArguments.data();
+        std::fprintf(stderr, "pc_noargs_resource_pack=%s\n", pcResourcePack.c_str());
+    }
 #endif
     int smokeFrames = 0;
     // 联机无头自测:按仿真 tick 数而非显示帧数结束,便于两端在同一 tick 上
