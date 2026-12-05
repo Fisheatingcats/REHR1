@@ -4297,6 +4297,10 @@ int main(int argc, char** argv) {
     // 主机已创建房间、正等客机握手进关。用显式标志而不是 appScene==Entry:
     // 无 --entry-ui 时无头启动的初始场景就是 Play,不能拿菜单场景当等待状态。
     bool lanHostWaitingJoin = false;
+    // 本端要绑定的 UDP 端口。局域网主机用游戏发现端口 24024(客机的广播探测
+    // 才能命中);客机/互联网模式改用随机临时端口(0),否则同一台机器上再开
+    // 一个客户端会抢占 24024 导致 bind 失败,也避免与主机自己冲突。
+    std::uint16_t lanBindPort = 24024;
     LanProfile lanProfileSelf;    // 本端档案(名字/职业/外观),握手时发送
     // 互联网联机(M4)。信令/中继服务器撮合房间;打洞成功则直连,失败则走中继。
     // 底层字节仍由 lanTransport(UdpTransport)收发;relayTransport 在其上做
@@ -4763,7 +4767,7 @@ int main(int argc, char** argv) {
     ensureLanTransport = [&]() {
         if (lanTransport.isOpen()) { return true; }
         std::string error;
-        if (!lanTransport.open(lanDebugPort, &error)) {
+        if (!lanTransport.open(lanBindPort, &error)) {
             lanStatus = "network unavailable: " + error;
             std::fprintf(stderr, "LAN transport open failed: %s\n", error.c_str());
             notice("NETWORK UNAVAILABLE");
@@ -4796,6 +4800,7 @@ int main(int argc, char** argv) {
         lanRoomCode.clear();
         lanPendingLevel = 0;
         lanHostWaitingJoin = false;
+        lanBindPort = 24024; // 回到默认:下一次创建房间重新决定端口
     };
     lanStopAll = [&]() { stopLan(); };
     // 菜单动作。
@@ -4808,6 +4813,7 @@ int main(int argc, char** argv) {
         lanMode = 1;
         lanProfileSelf = makeLanProfile();
         coopActive = true;
+        lanBindPort = 24024; // 主机必须绑发现端口,客机的广播才能到达
         lanHost = std::make_unique<LanHost>(lanTransport, lanProfileSelf, 1, lanResourceCrc());
         lanHost->open(SDL_GetTicks());
         lanHostWaitingJoin = true;
@@ -4817,6 +4823,9 @@ int main(int argc, char** argv) {
         std::printf("lan_host_open port=%u\n", unsigned(lanTransport.localAddress().port));
     };
     lanMenuJoinRoom = [&]() {
+        // 客机改用随机临时端口:同一台机器上再开一个客户端不会抢主机的 24024,
+        // 也避免两台机器上"先到先用"的端口竞争。
+        lanBindPort = 0;
         if (!ensureLanTransport()) { return; }
         // 客机进入"扫描并选择房间"页。加入前的关卡载入等收到 START_GAME 后再做。
         if (lanMode != 2 || !lanClient) {
@@ -4859,6 +4868,7 @@ int main(int argc, char** argv) {
     };
     // 主机:向服务器登记房间。房间码到达后再创建 LanHost 并进关卡。
     lanMenuNetHostRoom = [&]() {
+        lanBindPort = 0; // 互联网模式走信令打洞,不需要绑发现端口
         if (!ensureLanTransport() || !netServerAddress(lanSignalServer)) {
             lanSignalStatus = "relay server not configured (--net-host SERVER:PORT)";
             notice("NO RELAY SERVER");
@@ -4886,6 +4896,7 @@ int main(int argc, char** argv) {
     };
     // 客机:打开房间码输入页。
     lanMenuNetJoinRoom = [&]() {
+        lanBindPort = 0; // 同主机:互联网模式不需要固定发现端口
         if (!ensureLanTransport() || !netServerAddress(lanSignalServer)) {
             lanSignalStatus = "relay server not configured (--net-client SERVER:PORT)";
             notice("NO RELAY SERVER");
@@ -5251,6 +5262,9 @@ int main(int argc, char** argv) {
     // 联机调试入口:--lan-host PORT / --lan-client HOST PORT。跳过菜单直接进入
     // 第 1 关并建立会话(主机立即载入;客机由 START_GAME 驱动载入)。
     if (lanDebugMode == 1) {
+        // 调试主机:--lan-host PORT 指定要绑定的端口。为了 PC 上双开自测,
+        // 允许绑一个非 24024 的端口(客机用 --lan-client 直连即可)。
+        lanBindPort = lanDebugPort;
         ensureLanTransport();
         lanMode = 1;
         lanProfileSelf = makeLanProfile();
@@ -5271,37 +5285,32 @@ int main(int argc, char** argv) {
         }
     } else if (lanDebugMode == 2) {
         // 客机绑定临时端口(0),避免与主机固定端口冲突;lanDebugPort 是目标主机端口。
-        const std::uint16_t savedPort = lanDebugPort;
-        lanDebugPort = 0;
+        const std::uint16_t targetPort = lanDebugPort;
+        lanBindPort = 0;
         ensureLanTransport();
-        lanDebugPort = savedPort;
         lanMode = 2;
         lanProfileSelf = makeLanProfile();
         lanClient = std::make_unique<LanClient>(lanTransport, lanProfileSelf, lanResourceCrc());
         lanClient->open(SDL_GetTicks());
         NetAddress target;
-        if (lanDebugHost && UdpTransport::parseIpv4(lanDebugHost, savedPort, target)) {
+        if (lanDebugHost && UdpTransport::parseIpv4(lanDebugHost, targetPort, target)) {
             lanClient->join(target, SDL_GetTicks());
             std::printf("lan_debug_client bind=%u join=%s:%u\n",
-                        unsigned(lanTransport.localAddress().port), lanDebugHost, unsigned(savedPort));
+                        unsigned(lanTransport.localAddress().port), lanDebugHost, unsigned(targetPort));
         } else {
             std::fprintf(stderr, "lan-client: invalid host %s\n", lanDebugHost ? lanDebugHost : "(null)");
         }
     } else if (lanDebugMode == 3) {
         // 互联网主机调试:登记房间;房间码与打洞由 netSignalPoll 推进。
-        const std::uint16_t savedPort = lanDebugPort;
-        lanDebugPort = 0;
+        lanBindPort = 0; // lanMenuNetHostRoom 内部也会置 0,这里提前设置避免误绑
         ensureLanTransport();
-        lanDebugPort = savedPort;
         if (lanMenuNetHostRoom) { lanMenuNetHostRoom(); }
         std::fprintf(stderr, "net_debug_host bind=%u server=%s:%u\n", unsigned(lanTransport.localAddress().port),
                     lanDebugRelayServer ? lanDebugRelayServer : "(null)", unsigned(lanDebugRelayPort));
     } else if (lanDebugMode == 4) {
         // 互联网客机调试:房间码由 --net-client 的第二个参数给出。
-        const std::uint16_t savedPort = lanDebugPort;
-        lanDebugPort = 0;
+        lanBindPort = 0;
         ensureLanTransport();
-        lanDebugPort = savedPort;
         if (lanMenuNetJoinRoom) { lanMenuNetJoinRoom(); }
         if (lanDebugRoomCode) { lanRoomCode = lanDebugRoomCode; if (lanMenuNetConnect) { lanMenuNetConnect(); } }
         std::fprintf(stderr, "net_debug_client bind=%u server=%s:%u code=%s\n", unsigned(lanTransport.localAddress().port),
