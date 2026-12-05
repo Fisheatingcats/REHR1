@@ -81,7 +81,8 @@ inline bool decodeHrmpPacket(const std::vector<std::uint8_t>& data, HrmpPacket& 
 // 这样单个数据报丢失可被下一个数据报补回。每个样本按小端编码为
 // tick(u32) || count(u8) || count * InputFrame(u16 每个),槽位顺序与
 // teamArr 一致。count 表示发送方拥有的槽位数(客户端为 1,主机转发整队为 2)。
-constexpr int kInputBundleRedundancy = 3; // 每个 bundle 的采样数
+// 注:冗余窗口取 4 而非 3,让"单个包丢失"在 24Hz 下必有两次后续补发覆盖。
+constexpr int kInputBundleRedundancy = 4; // 每个 bundle 的采样数
 
 struct InputSample {
     std::uint32_t tick = 0;

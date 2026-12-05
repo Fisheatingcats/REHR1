@@ -21,7 +21,11 @@
 - **多账号 SD 卡压缩存档与映射表**：
   - `game/save_compress.hpp`：4KB 窗口 `HRLZ`（LZSS / Raw 自动回退 + FNV-1a 校验）。
   - `game/save_repository.hpp`：`accounts.map`（`YONGZHE_MAP_V1`）映射表管理账号、SD 卡子目录、槽位路径与压缩体积元信息，使用 `.tmp/.bak` 原子替换与 `fsdevCommitDevice("sdmc")` 落盘，可从设置页直接进入管理。
-- **多人联机架构设计**：`docs/multiplayer-architecture.md`（仅完成架构与协议文档，尚未编写联机代码）。
+- **多人联机（M1 本地双人 + M2 传输层/帧同步 + M3 局域网）**：
+  - **M1 本地双人**：`SourceScene` 支持第二主角（`hero2_` + `growth2_`），`tickCoop(PlayerInputs)` 同帧驱动两位玩家；单人 `stateHash()` 保持逐字节不变（7200 tick 金样本回归通过）；主菜单“双人游戏”子菜单已接通本地双人开局。
+  - **M2 传输抽象与帧同步**：`game/net_transport.hpp`（`INetTransport` / `LoopbackTransport`，带丢包/延迟/抖动的确定性链路）、`platform/net_udp.hpp`（Windows Winsock2 / POSIX / Switch libnx bsd）、`game/net_session`（输入延迟确定性帧同步 + 回滚快照 + 哈希校验）、`game/snapshot_io.hpp`（`SourceScene` 完整状态序列化）。CTest 覆盖 10% 丢包 + 抖动链路下两端收敛到同一 `coopStateHash()`。
+  - **M3 局域网联机**：`game/net_lan`（HRMP/1 之上的 LAN 编排层）：UDP 24024 广播发现、两阶段握手（JOIN_ACK → START_GAME，START_GAME 每 500ms 重发直至收到对端输入）、输入包冗余窗口、每 24 tick 权威哈希校验、每 96 tick（及每 2 秒兜底）完整快照下发与客机按需采纳、快照按 1200 字节分片重组。菜单新增“局域网：创建房间 / 查找房间”，PC 两端 `--lan-host PORT` / `--lan-client HOST PORT` 已实测 6000 帧同 tick 同哈希且零重同步。
+  - **M4 互联网房间码与中继**：尚未实现。
 
 ---
 
@@ -51,10 +55,16 @@ D:\WorkSpace\switch-wsl\projects\hero-road-switch\
 │   ├── save_repository.hpp       # 多账号映射表 AccountMappingTable 与 SD 仓储 SaveRepository
 │   ├── input_mapping.hpp         # 15 动作键盘+手柄/ZL/ZR 映射表与 .keymap 持久化
 │   └── settings.hpp              # AppLanguage（默认 ZhCn）与 .settings 持久化
+│   ├── net_protocol.hpp / .cpp   # HRMP/1 线上协议：20 字节包头、CRC32、INPUT_BUNDLE 编解码
+│   ├── net_transport.hpp / .cpp  # INetTransport 抽象 + LoopbackTransport（丢包/延迟/抖动确定性链路）
+│   ├── net_session.hpp / .cpp    # 输入延迟确定性帧同步、回滚快照、权威哈希校验
+│   ├── net_lan.hpp / .cpp        # 局域网编排：广播发现、JOIN/START 握手、输入冗余、哈希校验、快照分片
+│   └── snapshot_io.hpp           # SnapshotWriter/SnapshotReader（LEB128 + zigzag）
 ├── platform/
 │   ├── host.hpp                  # 跨平台宿主接口（SD 初始化、swkbd、ensureDirTree、commitStorage、boot.log）
 │   ├── pc/host.cpp               # PC 空实现 + std::filesystem 目录创建
 │   ├── switch/host.cpp           # Switch sdmc 挂载、boot.log、swkbd、fsdevCommitDevice("sdmc")
+│   ├── net_udp.hpp / .cpp        # UdpTransport：Windows Winsock2 / POSIX / Switch libnx bsd（socketInitializeDefault）
 │   ├── audio.hpp / audio_limit.hpp
 │   ├── font.hpp / font.cpp       # TrueType 字体渲染
 │   ├── resource_pack.hpp / .cpp  # HRRS 外置资源包读取（resources.bin，含 64 位文件偏移与 CRC 校验）
@@ -66,6 +76,7 @@ D:\WorkSpace\switch-wsl\projects\hero-road-switch\
 │   └── README.md
 ├── tests/
 │   ├── core_tests.cpp            # 7200-tick 回放、碰撞战斗、入口菜单、按键映射、设置、HRLZ 与多账号仓储测试
+│   ├── net_tests.cpp             # 协议/帧同步/回滚/场景快照/传输层/LAN 握手与丢包同步测试
 │   └── source_tests.cpp          # 原版关卡时序回放测试
 ├── dist/                         # 本地构建产物（resources.bin、hero-road.nsp、hero-road.nro 等）
 └── target/                       # hacBrewPack 中间产物与 verification hactool 日志
@@ -84,9 +95,10 @@ cmake --build D:\WorkSpace\switch-wsl\projects\hero-road-switch\build-pc
 ctest --test-dir D:\WorkSpace\switch-wsl\projects\hero-road-switch\build-pc --output-on-failure
 ```
 
-当前测试项（`2/2 Passed`）：
+当前测试项（`3/3 Passed`）：
 1. `core_replay_collision_combat`（含 `SettingsConfig`、`HRLZ`、`SaveRepository` 与 `accounts.map` 恢复）
 2. `source_level_timing_replay`
+3. `net_protocol_lockstep`（输入位掩码/CRC32/HRMP 包头、本地双人、单人逐帧回归、帧同步收敛、10% 丢包容错、回滚、场景快照、传输层、LAN 握手 + 同步、丢包 LAN）
 
 ### 3.2 Switch 编译与 NSP/NRO 打包（WSL2 `Ubuntu-24.04`）
 依赖 `D:\WorkSpace\switch-wsl\toolchains\switch` 与签名密钥 `D:\WorkSpace\switch-wsl\.switch\prod.keys`：
@@ -167,8 +179,15 @@ sdmc:/switch/hero-road/
      - 检查 `sdmc:/switch/hero-road/boot.log` 确认无异常路径或写入失败日志。
 2. **替换最终游戏图标**：
    - 将您的 GPT 终版方图转换为 256×256 Baseline JPEG 覆盖 `packaging/icon.jpg`（备份覆盖 `packaging/logo.jpg`），重新运行 `build_switch.py`。
-3. **推进多人联机模块开发**：
-   - 依据 [multiplayer-architecture.md](file:///D:/WorkSpace/switch-wsl/projects/hero-road-switch/docs/multiplayer-architecture.md) 路线图执行：
-     - **M1**：扩展 `SourceScene::players_[2]`，完成本地双人同屏与 Switch 双 Joy-Con 横握输入拆分（打通主菜单“双人游戏”按钮）；
-     - **M2**：新增 `platform/net_udp.hpp`（PC Winsock / POSIX + Switch `socketInitializeDefault()`）与主机广播发现；
-     - **M3/M4**：接入房间匹配、`HRMP/1` 同步协议与断线重连。
+3. **多人联机后续工作**：
+   - M1（本地双人）、M2（传输层 + 帧同步）、M3（局域网）已完成，见 [multiplayer-architecture.md](file:///D:/WorkSpace/switch-wsl/projects/hero-road-switch/docs/multiplayer-architecture.md) 路线图。
+   - **待真机联调（M3 收尾）**：两台 Switch 之间、以及 PC ↔ Switch 跨端同 Wi-Fi 实测 24024 广播发现与整局同步；Switch 端依赖 `platform/net_udp.cpp` 中的 `socketInitializeDefault()`，应在 `host::initialize()` 之后、进入局域网菜单前完成初始化，退出时 `socketExit()`。
+   - **M4**：房间码撮合与 NAT 穿透/中继服务（Go/Rust 轻量服务），联调掉线自动降级。
+   - **PC 双进程自测命令**（无头冒烟，验证端到端同步）：
+     ```text
+     hero-road.exe --resource-pack dist/resources.bin --levels-dir <关卡目录> --smoke-ticks 2000 --lan-host 24100
+     hero-road.exe --resource-pack dist/resources.bin --levels-dir <关卡目录> --smoke-ticks 2000 --lan-client 127.0.0.1 24100
+     ```
+     建议用 `--smoke-ticks`（按共同仿真 tick 收尾）而不是 `--smoke-frames`：两端场景载入时机不同，
+     按帧数收尾会留下 0~3 个 tick 的启动偏差，容易被误判成不同步。以 tick 收尾时两端末行的
+     `ticks=` / `hash=` 必须逐字节一致，且 `lan_session ... resynced=0 failed=0`。

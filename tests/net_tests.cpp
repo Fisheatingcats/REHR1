@@ -1,8 +1,11 @@
 #include "game/net_types.hpp"
 #include "game/net_protocol.hpp"
 #include "game/net_session.hpp"
+#include "game/net_transport.hpp"
+#include "game/net_lan.hpp"
 #include "game/battle.hpp"
 #include "game/source_scene.hpp"
+#include "game/snapshot_io.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -295,8 +298,8 @@ static void coopM1Tests() {
     single.useSourceLevel(refLevel, false);
     coop.useSourceLevel(refLevel, false);
     coop.sourceScene()->setCoop(true);
-    check(coop.sourceScene()->coop() && coop.sourceScene()->hero2().body.hp == 120,
-          "coop mode spawns a 120 HP second hero");
+    check(coop.sourceScene()->coop() && coop.sourceScene()->hero2().body.hp > 100,
+          "coop mode spawns a second hero with warrior growth HP");
     check(coop.sourceScene()->hero2().body.box.x > 0, "second hero starts on the floor");
     const int initialY = coop.sourceScene()->hero2().body.box.y;
     const int initialX = coop.sourceScene()->hero2().body.box.x;
@@ -359,8 +362,405 @@ static void coopM1Tests() {
     check(campaignCoop.stateHash() == campaignSingle.stateHash(),
           "coop campaign keeps the P1 hash identical to single-player");
     check(campaignCoop.sourceScene()->hero2().body.hp > 0, "P2 survives the campaign ticks");
+
+    // 双人战斗交互:敌人能攻击 P2、P2 倒下后 P1 靠近可复活、双人同时倒地才失败。
+    {
+        // 敌人攻击 P2:造一个已索敌的 l1 敌人,把 P2 摆在其攻击框内,P2 血量应下降。
+        Battle foe;
+        foe.setMage(false);
+        foe.useSourceLevel(lvl, true);
+        auto* fscene = foe.sourceScene();
+        fscene->setCoop(true);
+        const int p2max = fscene->hero2().body.hp;
+        fscene->damageHero2(50);
+        check(fscene->hero2().body.hp == p2max - 50,
+              "damageHero2 reduces P2 HP through the normal hurt reaction");
+        // 等无敌窗口结束后再补致命伤害。
+        for (int i = 0; i < 30; ++i) {
+            PlayerInputs p{}; p[0] = InputFrame{}; p[1] = InputFrame{};
+            fscene->tickCoop(p);
+        }
+        fscene->damageHero2(99999);
+        check(fscene->hero2().body.hp <= 0, "P2 dies under lethal damage");
+        // 把 P1 移到 P2 旁边,跑 tickCoop 若干帧让复活逻辑生效。
+        const_cast<SourceActor&>(fscene->hero()).body.box.x = fscene->hero2().body.box.x + 30;
+        const_cast<SourceActor&>(fscene->hero()).body.box.y = fscene->hero2().body.box.y;
+        for (int i = 0; i < 60; ++i) {
+            PlayerInputs p{}; p[0] = InputFrame{}; p[1] = InputFrame{};
+            fscene->tickCoop(p);
+        }
+        check(fscene->hero2().body.hp > 0, "P1 revives a downed P2 when standing close");
+    }
+    {
+        // 双人失败规则:P1 单独死亡不触发失败;P2 也死才失败。
+        Battle defeatTest;
+        defeatTest.setMage(false);
+        defeatTest.useSourceLevel(refLevel, false);
+        auto* dscene = defeatTest.sourceScene();
+        dscene->setCoop(true);
+        // 分开两人,避免 P2 靠近时自动复活 P1 干扰本测试。
+        const_cast<SourceActor&>(dscene->hero2()).body.box.x += 400;
+        dscene->damageHero(99999); // P1 死
+        for (int i = 0; i < 80; ++i) {
+            PlayerInputs p{}; p[0] = InputFrame{}; p[1] = InputFrame{};
+            dscene->tickCoop(p);
+        }
+        check(!dscene->defeated(), "P1 death alone does not trigger defeat in coop");
+        check(dscene->hero2().body.hp > 0, "P2 is still alive after P1 dies");
+        dscene->damageHero2(99999); // P2 也死
+        for (int i = 0; i < 80 && !dscene->defeated(); ++i) {
+            PlayerInputs p{}; p[0] = InputFrame{}; p[1] = InputFrame{};
+            dscene->tickCoop(p);
+        }
+        check(dscene->defeated(), "both heroes down triggers defeat");
+    }
 }
 
+// ---------------------------------------------------------------------------
+// M2:真实场景快照。captureSnapshot/applySnapshot 必须逐字节还原,恢复后继续
+// 模拟的结果与不中断模拟的结果完全一致;单人哈希不受影响。
+
+static void sceneSnapshotTests() {
+    // 先跑一段 campaign(有敌人/坡面/波次),在中间截一份快照,记录哈希。
+    Battle battle;
+    battle.setMage(false);
+    SourceLevel level = flatLevel();
+    battle.useSourceLevel(level, true);
+    SourceScene* scene = battle.sourceScene();
+    PlayerInputs pair{};
+    int scriptTick = 0; // 全局输入脚本游标:恢复快照后必须从同一位置继续
+    const auto scriptInput = [](int i) {
+        InputFrame frame;
+        frame.right = (i / 7) % 2 == 0;
+        frame.attackPressed = i % 13 == 0;
+        frame.jumpPressed = i % 29 == 0;
+        return frame;
+    };
+    const auto runAScriptedTicks = [&](int count) {
+        for (int i = 0; i < count; ++i) {
+            pair[0] = scriptInput(scriptTick++);
+            battle.tick(pair[0]);
+        }
+    };
+    runAScriptedTicks(180);
+    std::vector<std::uint8_t> snapshot;
+    scene->captureSnapshot(snapshot);
+    check(!snapshot.empty(), "captureSnapshot produces bytes");
+    check(snapshot.size() > 100, "snapshot contains meaningful scene state");
+    const std::uint64_t hashAtSnapshot = battle.stateHash();
+    const std::uint32_t ticksAtSnapshot = scene->ticks();
+    // 继续模拟 90 tick,然后恢复快照:哈希与 tick 必须回到快照点。
+    runAScriptedTicks(90);
+    check(battle.stateHash() != hashAtSnapshot, "state actually advanced after the snapshot");
+    check(scene->applySnapshot(snapshot), "applySnapshot accepts a well-formed snapshot");
+    check(battle.stateHash() == hashAtSnapshot, "applySnapshot restores the exact state hash");
+    check(scene->ticks() == ticksAtSnapshot, "applySnapshot restores the tick counter");
+    // 恢复后从脚本的同一位置继续跑 90 tick,结果应与"不中断直跑"一致 —— 证明快照
+    // 覆盖了全部影响后续 tick 的状态(含 RNG、波次、敌人、坡面 footY)。
+    scriptTick = 180; // 回卷输入游标到快照点
+    runAScriptedTicks(90);
+    const std::uint64_t replayedHash = battle.stateHash();
+    // 用第二份场景做对照:截同一快照点后直接跑 90 tick。
+    Battle control;
+    control.setMage(false);
+    SourceLevel controlLevel = flatLevel();
+    control.useSourceLevel(controlLevel, true);
+    PlayerInputs controlPair{};
+    for (int i = 0; i < 270; ++i) {
+        controlPair[0] = scriptInput(i);
+        control.tick(controlPair[0]);
+    }
+    check(replayedHash == control.stateHash(),
+          "replaying after applySnapshot matches an uninterrupted run (RNG/waves/terrain all restored)");
+    // 损坏/截断/跨关卡快照必须被拒绝且不破坏场景。
+    std::vector<std::uint8_t> corrupted = snapshot;
+    corrupted[corrupted.size() / 2] ^= 0xFF;
+    const std::uint64_t beforeCorrupt = battle.stateHash();
+    scene->applySnapshot(corrupted); // 可能部分解析,但读校验失败应返回 false
+    // 无论是否被部分改写,重新应用正确快照都必须回到正确状态。
+    check(scene->applySnapshot(snapshot), "good snapshot re-applies after a corrupted attempt");
+    check(battle.stateHash() == hashAtSnapshot, "good snapshot restores state after corruption attempt");
+    std::vector<std::uint8_t> truncated(snapshot.begin(), snapshot.end() - 20);
+    check(!scene->applySnapshot(truncated), "truncated snapshot is rejected");
+    (void)beforeCorrupt;
+    // 单人哈希不受影响:没开双人时快照里 twoPlayer_ 为 false,恢复后仍与单人一致。
+    check(!scene->coop(), "solo scene stays solo after snapshot round-trip");
+}
+
+// ---------------------------------------------------------------------------
+// M3:传输层。LoopbackLink 的丢包与延迟必须是确定性的,并能如实计数。
+
+static void transportTests() {
+    // 无丢包、零延迟:A 发的 B 立刻收到,B 回给 A 也一样。
+    {
+        LoopbackLink link(0, 0, 0);
+        const int a = link.addEndpoint(), b = link.addEndpoint();
+        LoopbackTransport ta(link, a), tb(link, b);
+        const std::vector<std::uint8_t> bytes{1, 2, 3};
+        check(ta.send(tb.localAddress(), bytes), "point-to-point send succeeds");
+        NetDatagram datagram;
+        // 零延迟:receive 内部 pump 后立即可取。
+        check(tb.receive(datagram) && datagram.bytes == bytes, "zero-latency datagram arrives intact");
+        check(datagram.from == ta.localAddress(), "receiver sees the sender address");
+        check(!tb.receive(datagram), "no phantom datagram when inbox is empty");
+    }
+    // 固定延迟:在延迟未到之前收不到,推进后收到。
+    {
+        LoopbackLink link(0, 80, 0);
+        const int a = link.addEndpoint(), b = link.addEndpoint();
+        LoopbackTransport ta(link, a), tb(link, b);
+        ta.send(tb.localAddress(), std::vector<std::uint8_t>{9});
+        NetDatagram datagram;
+        check(!tb.receive(datagram), "datagram held back until its latency elapses");
+        tb.advanceMs(79);
+        check(!tb.receive(datagram), "still not arrived one ms early");
+        tb.advanceMs(1);
+        check(tb.receive(datagram) && datagram.bytes[0] == 9, "arrives exactly at the latency boundary");
+    }
+    // 高丢包:发送成功但因丢弃永远收不到,丢弃计数上涨。
+    {
+        LoopbackLink link(1000, 0, 0, 12345u); // 100% 丢包
+        const int a = link.addEndpoint(), b = link.addEndpoint();
+        LoopbackTransport ta(link, a), tb(link, b);
+        int sent = 0;
+        for (int i = 0; i < 50; ++i) { if (ta.send(tb.localAddress(), std::vector<std::uint8_t>{1})) { ++sent; } }
+        NetDatagram datagram;
+        check(!tb.receive(datagram), "100% loss means nothing ever arrives");
+        check(sent == 50, "send() reports success under UDP loss semantics");
+        check(ta.droppedCount() == 50, "every dropped datagram is counted");
+    }
+    // 广播:所有其它端点都能收到,发送者自己不收。
+    {
+        LoopbackLink link(0, 0, 0);
+        const int a = link.addEndpoint(), b = link.addEndpoint(), c = link.addEndpoint();
+        LoopbackTransport ta(link, a), tb(link, b), tc(link, c);
+        ta.sendBroadcast(24024, std::vector<std::uint8_t>{7});
+        NetDatagram datagram;
+        check(tb.receive(datagram), "broadcast reaches peer B");
+        check(tc.receive(datagram), "broadcast reaches peer C");
+        check(!ta.receive(datagram), "broadcast never loops back to sender");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M3:局域网握手 + 帧同步。两个 SourceScene 各跑一份独立仿真,通过 LoopbackLink
+// 冒充的 UDP 网络完成发现/加入/开赛,再同步跑几百 tick 必须哈希一致。
+
+struct LanPeer {
+    SourceLevel level;
+    Battle battle;
+    LockstepSession session;
+
+    LanPeer(int localPlayer, bool withSnapshots)
+        : level(flatLevel()), battle(),
+          session(NetConfig{localPlayer, 2, 2, 120, 512 * 1024}, makeHooks(withSnapshots)) {
+        battle.setMage(false);
+        battle.useSourceLevel(level, true);
+        // 联机是双人:P2 参与仿真,哈希必须覆盖 P2(用 coopStateHash)。
+        battle.sourceScene()->setCoop(true);
+    }
+
+    GameHooks makeHooks(bool withSnapshots) {
+        GameHooks hooks;
+        hooks.tickFn = [this](const PlayerInputs& frames) { battle.tickCoop(frames); };
+        hooks.stateHashFn = [this]() {
+            return battle.sourceScene() ? battle.sourceScene()->coopStateHash() : battle.stateHash();
+        };
+        if (withSnapshots) {
+            // 会话构造时就会立即抓一份初始快照,而那时关卡尚未载入(成员按声明
+            // 顺序构造,tickFn 的 Battle 也一样在 loadLevel 之前为空)。因此空守卫。
+            hooks.saveFn = [this]() {
+                std::vector<std::uint8_t> bytes;
+                if (battle.sourceScene()) { battle.sourceScene()->captureSnapshot(bytes); }
+                return bytes;
+            };
+            hooks.restoreFn = [this](const std::vector<std::uint8_t>& bytes) {
+                return battle.sourceScene() && battle.sourceScene()->applySnapshot(bytes);
+            };
+        }
+        return hooks;
+    }
+};
+
+static void lanHandshakeTests() {
+    // 载荷编解码往返(含中文昵称)。
+    {
+        LanAdvertiseInfo advertise; advertise.hostName = "勇者A"; advertise.port = 24024;
+        advertise.levelId = 3; advertise.playerCount = 1; advertise.resourceCrc = 0xDEADBEEF; advertise.inGame = false;
+        LanAdvertiseInfo decoded;
+        check(decodeLanAdvertise(encodeLanAdvertise(advertise), decoded), "advertise round-trips");
+        check(decoded.hostName == "勇者A" && decoded.levelId == 3 && decoded.resourceCrc == 0xDEADBEEF &&
+              decoded.playerCount == 1, "advertise fields preserved (UTF-8 name intact)");
+
+        LanJoinInfo join; join.profile.name = "客机B"; join.profile.mage = true; join.profile.appearance = 3;
+        join.resourceCrc = 0x11223344;
+        LanJoinInfo joinOut;
+        check(decodeLanJoin(encodeLanJoin(join), joinOut), "join round-trips");
+        check(joinOut.profile.name == "客机B" && joinOut.profile.mage && joinOut.profile.appearance == 3 &&
+              joinOut.resourceCrc == 0x11223344, "join fields preserved");
+
+        LanStartInfo start; start.levelId = 2; start.seed = 0x12345678;
+        start.hostProfile.name = "主机"; start.clientProfile.name = "客人"; start.clientProfile.female = true;
+        LanStartInfo startOut;
+        check(decodeLanStart(encodeLanStart(start), startOut), "start round-trips");
+        check(startOut.levelId == 2 && startOut.seed == 0x12345678 && startOut.clientProfile.female,
+              "start fields preserved");
+        // 截断载荷被拒绝。
+        std::vector<std::uint8_t> shortAdvertise = encodeLanAdvertise(advertise);
+        shortAdvertise.pop_back();
+        check(!decodeLanAdvertise(shortAdvertise, decoded), "truncated advertise is rejected");
+    }
+    // 快照分片:大快照切成多片后重组成原样。
+    {
+        std::vector<std::uint8_t> snapshot(5000);
+        for (std::size_t i = 0; i < snapshot.size(); ++i) { snapshot[i] = std::uint8_t(i * 31 + 7); }
+        std::vector<std::vector<std::uint8_t>> chunks;
+        sendLanSnapshot(42, snapshot, [&chunks](const std::vector<std::uint8_t>& bytes) {
+            chunks.push_back(bytes);
+        });
+        check(chunks.size() == 5, "5000-byte snapshot splits into five 1200-byte chunks");
+        LanSnapshotAssembler assembler;
+        std::vector<std::uint8_t> assembled;
+        bool done = false;
+        for (const auto& bytes : chunks) {
+            LanSnapshotChunk chunk;
+            check(decodeLanSnapshotChunk(bytes, chunk), "each chunk decodes");
+            done = assembler.receive(chunk, assembled) || done;
+        }
+        check(done && assembled == snapshot, "assembled snapshot matches the original byte-for-byte");
+    }
+
+    // 完整网络握手:host 广播、client 发现、加入、开赛,然后跑 400 个显示 tick。
+    LoopbackLink link(0, 40, 10, 0xC0FFEEu); // 局域网:40ms + 抖动,无丢包
+    const int hostIndex = link.addEndpoint(), clientIndex = link.addEndpoint();
+    LoopbackTransport hostTransport(link, hostIndex), clientTransport(link, clientIndex);
+
+    const std::uint32_t resourceCrc = 0xABCD1234u;
+    LanPeer hostPeer(0, true), clientPeer(1, true);
+    LanProfile hostProfile; hostProfile.name = "主机";
+    LanProfile clientProfile; clientProfile.name = "客机";
+    LanHost host(hostTransport, hostPeer.session, hostProfile, 1, resourceCrc, 0x594F4E47u);
+    LanClient client(clientTransport, clientPeer.session, clientProfile, resourceCrc);
+    host.open(0);
+    client.open(0);
+
+    std::uint32_t now = 0;
+    // 链路有自己的逻辑时钟;每个显示帧推进 16ms,数据报按各自的延迟到期。
+    const auto tickClock = [&](std::uint32_t ms) { now += ms; link.advance(int(ms)); };
+    const auto pumpBoth = [&](int displayFrame) {
+        tickClock(16);
+        // 主机与客机各自打戳本帧输入并广播。
+        InputFrame hostInput; hostInput.right = (displayFrame / 9) % 2 == 0;
+        InputFrame clientInput; clientInput.attackPressed = displayFrame % 11 == 0;
+        host.publishInput(hostInput);
+        client.publishInput(clientInput);
+        // 顺序:先收包再推进,模拟主循环每帧一次。
+        host.poll(now);
+        client.poll(now);
+        host.advance(4);
+        client.advance(4);
+    };
+
+    // 第 0 帧:client 广播发现,host 回应。
+    client.discover(now);
+    bool joined = false;
+    for (int frame = 0; frame < 120; ++frame) {
+        tickClock(16);
+        // 主线:主机/客机各自收包(发现回包、JOIN_ACK 在链路里往返)。
+        host.poll(now);
+        client.poll(now);
+        if (client.ackReceived()) { joined = true; break; }
+        // 每 10 帧再发现一次(广播可能延迟)。
+        if (frame % 10 == 9 && client.rooms().empty()) { client.discover(now); }
+        // 发现到房间后发起加入,失败时每 8 帧重试。
+        if (!client.rooms().empty() && frame % 8 == 6) { client.join(client.rooms().front().first, now); }
+    }
+    check(!client.rooms().empty(), "client discovered the host room via broadcast");
+    check(client.ackReceived() && host.clientJoined(), "handshake completes: JOIN_ACK received");
+    // 应用层(主机)选好关卡后发 START_GAME;客机据此开赛。
+    // (真实游戏里这一步发生在主机进入关卡时;测试里直接调用。)
+    host.sendStartGame(hostProfile, 1, 0x594F4E47u);
+    for (int frame = 0; frame < 60 && !client.started(); ++frame) { tickClock(16); host.poll(now); client.poll(now); }
+    check(client.started() && client.joined(), "client starts after START_GAME");
+    check(client.handshake().start.levelId == 1, "host announced the agreed level");
+    (void)joined;
+    // 握手完成前不应模拟出任何 tick,防止快照/输入乱序。
+    tickClock(16); host.poll(now); client.poll(now);
+
+    // 运行若干显示帧,双方用一致的输入同步模拟。
+    for (int frame = 0; frame < 400; ++frame) { pumpBoth(frame); }
+    const std::uint32_t hostTick = host.nextTick(), clientTick = client.nextTick();
+    // 允许少量延迟差(tick 对齐在 2 tick 内),但状态必须在共同 reachable tick 上一致。
+    check(hostTick >= 350 && clientTick >= 350,
+          "both peers simulate steadily once the handshake completes");
+    // 把两端推进到同一 tick(往返补发),再比较哈希。
+    for (int frame = 0; frame < 80; ++frame) {
+        InputFrame idle; host.publishInput(idle); client.publishInput(idle);
+        host.poll(now); client.poll(now);
+        tickClock(16);
+        host.advance(4); client.advance(4);
+        if (host.nextTick() == client.nextTick() && host.nextTick() > 10) { break; }
+    }
+    check(host.nextTick() == client.nextTick(), "peers converge to the same simulation tick");
+    check(hostPeer.battle.sourceScene()->coopStateHash() == clientPeer.battle.sourceScene()->coopStateHash(),
+          "LAN lockstep peers agree on the full co-op scene hash (P1+P2)");
+}
+
+// M2 验收:10% 丢包 + 抖动下的 INPUT_BUNDLE 与 STATE_SNAPSHOT 恢复。链路每个
+// 方向随机丢 10%(千分之百)并加 0..60ms 抖动;两端仍须收敛到同一 tick 与同一哈希。
+static void lossyLanTests() {
+    LoopbackLink link(100, 60, 60, 0x1234ABCDu);
+    LoopbackTransport hostTransport(link, link.addEndpoint());
+    LoopbackTransport clientTransport(link, link.addEndpoint());
+    LanPeer hostPeer(0, true), clientPeer(1, true);
+    LanProfile hostProfile; hostProfile.name = "lossy-host";
+    LanProfile clientProfile; clientProfile.name = "lossy-client";
+    LanHost host(hostTransport, hostPeer.session, hostProfile, 1, 0x55AA55AAu);
+    LanClient client(clientTransport, clientPeer.session, clientProfile, 0x55AA55AAu);
+    host.open(0);
+    client.open(0);
+    std::uint32_t now = 0;
+    const auto tickClock = [&](std::uint32_t ms) { now += ms; link.advance(int(ms)); };
+    // 发现/加入(丢包链路下需要多轮重试)。
+    client.discover(now);
+    for (int frame = 0; frame < 240 && !client.ackReceived(); ++frame) {
+        tickClock(16);
+        host.poll(now); client.poll(now);
+        if (client.ackReceived()) { break; }
+        if (frame % 6 == 5 && client.rooms().empty()) { client.discover(now); }
+        if (frame % 8 == 6 && !client.rooms().empty()) { client.join(client.rooms().front().first, now); }
+    }
+    check(client.ackReceived(), "lossy link still completes the handshake (retries cover loss)");
+    // 应用层发 START_GAME,客机开赛。
+    host.sendStartGame(hostProfile, 1, 0x594F4E47u);
+    for (int frame = 0; frame < 120 && !client.started(); ++frame) { tickClock(16); host.poll(now); client.poll(now); }
+    check(client.started(), "lossy link: START_GAME arrives and the client starts");
+    // 同步模拟:每帧两端打戳输入、收包、推进。
+    for (int frame = 0; frame < 900; ++frame) {
+        tickClock(16);
+        InputFrame hi; hi.right = (frame / 11) % 2 == 0; hi.attackPressed = frame % 17 == 0;
+        InputFrame ci; ci.left = (frame / 13) % 2 == 0; ci.jumpPressed = frame % 23 == 0;
+        host.publishInput(hi);
+        client.publishInput(ci);
+        host.poll(now); client.poll(now);
+        host.advance(4); client.advance(4);
+    }
+    // 排空:两端都用空闲输入继续,让残余数据报到达并追平。
+    for (int frame = 0; frame < 200; ++frame) {
+        tickClock(16);
+        InputFrame idle;
+        host.publishInput(idle); client.publishInput(idle);
+        host.poll(now); client.poll(now);
+        host.advance(4); client.advance(4);
+        if (host.nextTick() == client.nextTick() && host.nextTick() > 100) { break; }
+    }
+    check(host.nextTick() == client.nextTick(), "lossy link: peers catch up to the same tick");
+    check(hostPeer.battle.sourceScene()->coopStateHash() == clientPeer.battle.sourceScene()->coopStateHash(),
+          "lossy link: redundancy + snapshots keep the co-op state hash identical");
+    check(link.droppedCount() > 0, "the lossy link actually dropped datagrams during the run");
+    check(host.stats().ticksSimulated > 600 && client.stats().ticksSimulated > 600,
+          "both peers simulated the bulk of the run despite 10% loss");
+}
 int main() {
     inputCodecTests();
     crc32Tests();
@@ -371,6 +771,11 @@ int main() {
     lockstepConvergenceTest();
     lossyLinkTest();
     rollbackTest();
-    std::puts("PASS net: input codec, CRC32/HRMP packets, bundles, coop M1, solo parity, lockstep, loss tolerance, rollback");
+    sceneSnapshotTests();
+    transportTests();
+    lanHandshakeTests();
+    lossyLanTests();
+    std::puts("PASS net: input codec, CRC32/HRMP packets, bundles, coop M1, solo parity, lockstep, "
+              "loss tolerance, rollback, scene snapshots, transport, LAN handshake + sync, lossy LAN");
     return 0;
 }

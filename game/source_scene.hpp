@@ -225,6 +225,8 @@ public:
     int maxMp() const { return growth_.maxMp(); }
     // mainrole.getExp; also used by items and future save/debug entry points.
     void giveExperience(int amount);
+    // 双人:P2 的成长经验。P2 升级时回满 P2 血量并挂升级灯效。
+    void addHero2Experience(int amount);
     // changState(amount, "mp"); items and debug entry points.
     void giveMp(int amount);
     // Preview/test hook: place an item at an explicit world position without a
@@ -244,6 +246,8 @@ public:
     // Preview/test hook: applies damage through the normal hurt reaction so the
     // death movie and defeat board can be captured deterministically.
     void damageHero(int amount);
+    // 双人:P2 的受击条目(与 damageHero 对称),供敌人攻击与测试调用。
+    void damageHero2(int amount);
     // fightMain.checkOver: true once gameOver(false) stopped the fight.
     bool defeated() const { return defeated_; }
     const HeroGrowth& growth() const { return growth_; }
@@ -279,6 +283,15 @@ public:
     int hits() const { return hits_; }
     const std::vector<SourceEvent>& events() const { return events_; }
     std::uint64_t stateHash() const;
+    // 双人联机校验用的完整哈希:stateHash() 刻意不含 P2(保证单人回放哈希不变),
+    // 联机时若只比 stateHash,就看不出 P2 的分歧;此函数把 P2 状态与成长也折叠
+    // 进去,供 HRMP HASH_CHECK / 快照校验使用。
+    std::uint64_t coopStateHash() const;
+    // 确定性快照(联机架构文档 §4.2)。captureSnapshot 序列化所有会改变后续
+    // tick 结果的状态(含随机数、波次、敌人、掉落、坡面 footY 等);applySnapshot
+    // 校验版本、关卡与 CRC 后原地恢复。二者都不改动单人 stateHash 的语义。
+    void captureSnapshot(std::vector<std::uint8_t>& out) const;
+    bool applySnapshot(const std::vector<std::uint8_t>& bytes);
     // gameActorDate.role1Date.rolePet / roleCurPet. Pets are part of the local
     // save and of the village pet panel; the active pet also fights beside the
     // hero in campaign scenes.
@@ -303,6 +316,7 @@ private:
     bool setAction(SourceActor& actor, SourceAction action, int duration, bool force = false);
     void move(SourceActor& actor);
     void animate(SourceActor& actor, bool hero);
+    void tickSecondHero(const InputFrame& input);
     void createHit(SourceActor& actor, int duration, int reach, int top, int bottom, int numerator, int knockX, int knockY, int light = 1, bool magic = false);
     void createAreaHit(SourceActor& actor, int duration, int halfWidth, int top, int bottom, int numerator, int knockX, int knockY, int light = 1, bool magic = false);
     void setHeroLight(SourceLightKind kind);
@@ -325,6 +339,8 @@ private:
     // 双人 P2 的普攻命中判定,与 hitEnemy 相同的伤害公式,但以 hero2_ 为攻击方
     // 且不回复 MP。独立实现以免改动单人行进的 RNG 序列与哈希。
     bool hitEnemyWithP2(SourceActor& target, bool* acquired);
+    // 双人:敌人判定当前主动目标是不是 P2(最近距离内优先 P2)。
+    bool enemyTargetsSecondHero(const SourceEnemy& entry) const;
     void tickCampaign();
     void spawnProjectile();
     void spawnTarProjectile();
@@ -388,6 +404,10 @@ private:
     // stateHash,因此双人引用完全不影响单人回放哈希。
     SourceActor hero2_;
     bool twoPlayer_ = false;
+    // P2 独立成长:与 P1 共用等级表但独立经验。P2 死亡时进入"倒下等待",可被
+    // P1 靠近复活(双人规则)或等待波次结束。
+    HeroGrowth growth2_;
+    int reviveTicks_ = 0;
     std::uint32_t ticks_ = 0, random_ = 0x594f4e47;
     int hits_ = 0;
     bool campaign_ = false, mage_ = false, cleared_ = false;

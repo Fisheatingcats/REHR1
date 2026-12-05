@@ -163,6 +163,8 @@
 
 ## 7. 推荐落地里程碑
 
+> 进度（2026-12）：M1、M2、M3 已完成并在 PC 双进程无头实测中验证（6000 帧两端同 tick、同 `coopStateHash`、零重同步）；Switch 端已随全量构建打包进 NSP，待真机双机实测。M4 尚未开始。
+
 1. **M1 — 多主角核心与本地双人**：改造 `SourceScene` 支持 `players_[2]`，保持单人 `stateHash()` 回归不变；接入 `EntryPage::Two -> 本地双人` 与双设备输入分配。
 2. **M2 — 传输层抽象与环回压测**：实现 `INetTransport`（`LoopbackTransport` + `UdpTransport`），在 CTest 中注入 10% 丢包 / 80ms 抖动测试 `INPUT_BUNDLE` 与 `SCENE_SNAPSHOT` 恢复。
 3. **M3 — 局域网联机**：打通 UDP 24024 房间广播发现、Switch `bsd:u` 组网及 PC↔Switch 跨端同局域网游玩。

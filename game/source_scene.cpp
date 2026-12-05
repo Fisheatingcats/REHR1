@@ -1,11 +1,14 @@
 #include "game/source_scene.hpp"
 #include "game/net_types.hpp"
+#include "game/net_protocol.hpp"
+#include "game/snapshot_io.hpp"
 #include "game/level_data.hpp"
 #include "game/tip_frames.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <type_traits>
 
 namespace heroroad {
 namespace {
@@ -186,22 +189,26 @@ SourceScene::SourceScene(const SourceLevel& level, bool campaign, bool mage) :
     level_(level), campaign_(campaign && levelWaveSet(level.id()).count > 0), mage_(mage) { reset(); }
 
 void SourceScene::setCoop(bool enabled) {
-    // 双人模式一次启用,不可关闭。创建 P2 为战士模板:起点在 P1 右侧,独立血量
-    // 120(战士初始 150 偏强,双人首版用 120 更接近平衡),朝左面对 P1。
+    // 鍙屼汉妯″紡涓€娆″惎鐢?涓嶅彲鍏抽棴銆傚垱寤?P2 涓烘垬澹ā鏉?璧风偣鍦?P1 鍙充晶,鐙珛琛€閲?
+    // 120(鎴樺＋鍒濆 150 鍋忓己,鍙屼汉棣栫増鐢?120 鏇存帴杩戝钩琛?,鏈濆乏闈㈠ P1銆?
     if (twoPlayer_ == enabled) { return; }
     twoPlayer_ = enabled;
     if (!enabled) { return; }
     hero2_ = {};
+    // P2 鎴樺＋鎴愰暱:涓?P1 鍏辩敤绛夌骇鏇茬嚎,浣嗗甫鎴樺＋鍩虹 HP(鏈€澶氬悓姝ュ埌 P1 鍚岀骇)銆?
+    growth2_ = HeroGrowth(false);
+    if (growth_.level() > 1) { growth2_.setProgress(growth_.level() - 1, 0); }
     hero2_.body.box = {level_.spawnX() + 50 - 15, level_.spawnY() - 70, 30, 70};
-    hero2_.body.hp = 120;
+    hero2_.body.hp = growth2_.maxHp();
     hero2_.body.facing = -1;
-    // 基础战士属性(参考 mainrole1 初始):物理攻击/防御取低值,无 MP。
+    // 鍩虹鎴樺＋灞炴€?鍙傝€?mainrole1 鍒濆):鐗╃悊鏀诲嚮/闃插尽鍙栦綆鍊?鏃?MP銆?
     hero2_.pAtt = 10; hero2_.pDef = 0; hero2_.mAtt = 0; hero2_.mDef = 0;
     hero2_.hitPower = 10;
     hero2_.mp = 0;
-    hero2_.protectTicks = 20; // 与主英雄一致的无敌窗口
+    hero2_.protectTicks = 20; // 涓庝富鑻遍泟涓€鑷寸殑鏃犳晫绐楀彛
     hero2_.hitLeft = -15; hero2_.hitRight = 15;
     hero2_.hitTop = -70; hero2_.hitBottom = -10;
+    reviveTicks_ = 0;
 }
 
 void SourceScene::reset() {
@@ -402,6 +409,20 @@ void SourceScene::giveExperience(int amount) {
     }
 }
 
+void SourceScene::addHero2Experience(int amount) {
+    // 鍙屼汉:P2 涓?P1 鍏辩敤缁忛獙鏇茬嚎,浣嗘垚闀跨嫭绔?鍗囩骇鍥炴弧 HP 骞舵寕 llvup 鐏晥銆?
+    if (amount <= 0 || !twoPlayer_) { return; }
+    const int levelBefore = growth2_.level();
+    if (!growth2_.addExperience(amount)) { return; }
+    hero2_.body.hp = growth2_.maxHp();
+    setSpecialLight(hero2_.specialLight, SourceLightKind::Lvup);
+    emit(SourceEventType::LevelUp);
+    for (int level = levelBefore + 1; level <= growth2_.level(); ++level) {
+        const SourceTipKind tip = newSkillTip(level, false); // P2 涓烘垬澹亴涓?
+        if (tip != SourceTipKind::None) { emit(SourceEventType::Tip, int(tip)); }
+    }
+}
+
 void SourceScene::giveMp(int amount) {
     hero_.mp = std::clamp(hero_.mp + amount, 0, growth_.maxMp());
 }
@@ -596,20 +617,38 @@ void SourceScene::dropItem(SourceEnemy& enemy) {
 
 void SourceScene::collectNearby() {
     for (auto& item : items_) {
-        if (item.collected || std::abs(feetX(hero_) - item.x) > 30 || std::abs(feetY(hero_) - item.y) > 30) { continue; }
+        // 鍙屼汉:P1 涓?P2 閮藉彲鎷惧彇,鍏堝埌鍏堝緱(璋佹洿杩戝厛鍒ゅ畾;绛夎窛鏃?P1 浼樺厛)銆?
+        const int d1 = std::abs(feetX(hero_) - item.x) + std::abs(feetY(hero_) - item.y);
+        bool byHero2 = false;
+        if (twoPlayer_ && hero2_.body.hp > 0) {
+            const int d2 = std::abs(feetX(hero2_) - item.x) + std::abs(feetY(hero2_) - item.y);
+            if (d2 < d1) { byHero2 = true; }
+        }
+        const int dx = byHero2 ? std::abs(feetX(hero2_) - item.x) : std::abs(feetX(hero_) - item.x);
+        const int dy = byHero2 ? std::abs(feetY(hero2_) - item.y) : std::abs(feetY(hero_) - item.y);
+        if (item.collected || dx > 30 || dy > 30) { continue; }
         item.collected = true;
         // item.beGet: addSound("get1") on pickup.
         emit(SourceEventType::Pickup);
         switch (item.kind) {
-            case SourceItemKind::HealthSmall: hero_.body.hp = std::min(growth_.maxHp(), hero_.body.hp + 50); break;
-            case SourceItemKind::HealthMedium: hero_.body.hp = std::min(growth_.maxHp(), hero_.body.hp + 200); break;
-            case SourceItemKind::HealthBig: hero_.body.hp = std::min(growth_.maxHp(), hero_.body.hp + 500); break;
+            case SourceItemKind::HealthSmall:
+                if (byHero2) { hero2_.body.hp = std::min(growth2_.maxHp(), hero2_.body.hp + 50); }
+                else { hero_.body.hp = std::min(growth_.maxHp(), hero_.body.hp + 50); }
+                break;
+            case SourceItemKind::HealthMedium:
+                if (byHero2) { hero2_.body.hp = std::min(growth2_.maxHp(), hero2_.body.hp + 200); }
+                else { hero_.body.hp = std::min(growth_.maxHp(), hero_.body.hp + 200); }
+                break;
+            case SourceItemKind::HealthBig:
+                if (byHero2) { hero2_.body.hp = std::min(growth2_.maxHp(), hero2_.body.hp + 500); }
+                else { hero_.body.hp = std::min(growth_.maxHp(), hero_.body.hp + 500); }
+                break;
             case SourceItemKind::MpSmall: giveMp(20); break;
             case SourceItemKind::MpMedium: giveMp(50); break;
             case SourceItemKind::MpBig: giveMp(100); break;
-            case SourceItemKind::ExpSmall: giveExperience(20); break;
-            case SourceItemKind::ExpMedium: giveExperience(100); break;
-            case SourceItemKind::ExpBig: giveExperience(500); break;
+            case SourceItemKind::ExpSmall: giveExperience(20); addHero2Experience(10); break;
+            case SourceItemKind::ExpMedium: giveExperience(100); addHero2Experience(50); break;
+            case SourceItemKind::ExpBig: giveExperience(500); addHero2Experience(250); break;
             case SourceItemKind::Material: materials_.push_back(item.id); break;
             case SourceItemKind::Equipment: addToInventory(item.equip); break;
         }
@@ -889,11 +928,14 @@ void SourceScene::animate(SourceActor& actor, bool isHero) {
     // mainrole1/mainrole2 DealPic "dead" frame 20 calls delThis(), which marks
     // the role thisOver and removes it from teamArr. fightMain.checkOver sees
     // the empty team on the same frame and starts gameOver(false).
+    // 鍙屼汉:鍙湁 P2 涔熷€掍笅(鎴?P1 鏄渶鍚庝竴涓瓨娲昏€?P2 涓嶅瓨鍦?鎵?gameOver銆?
     if (isHero && actor.action == SourceAction::Dead && phase >= 20 && !heroOver_) {
         heroOver_ = true;
-        defeated_ = true;
-        actor.hitTicks = 0;
-        emit(SourceEventType::Defeat);
+        if (!twoPlayer_ || hero2_.body.hp <= 0) {
+            defeated_ = true;
+            actor.hitTicks = 0;
+            emit(SourceEventType::Defeat);
+        }
     }
     actor.body.state = actor.body.hp <= 0 ? ActorState::Dead : actor.action == SourceAction::Hurt ? ActorState::Hurt :
         actor.action >= SourceAction::Attack1 && actor.action <= SourceAction::Skill2 ? ActorState::Attack :
@@ -1269,22 +1311,74 @@ void SourceScene::tick(const InputFrame& input) {
 }
 
 void SourceScene::tickCoop(const PlayerInputs& inputs) {
-    // 双人模式:先按单人的完整路径推进 P1(输入 inputs[0]),再推进 P2(inputs[1])。
-    // P2 使用与 P1 相同的战士移动/攻击子集,但独立血量、朝向、动作与成长。
-    // 单人模式(twoPlayer_ == false)沿用旧签名,保证 7200-tick 回放哈希不变。
+    // 鍙屼汉妯″紡:鍏堟寜鍗曚汉鐨勫畬鏁磋矾寰勬帹杩?P1(杈撳叆 inputs[0]),鍐嶆帹杩?P2(inputs[1])銆?
+    // 鍗曚汉妯″紡(twoPlayer_ == false)娌跨敤鏃х鍚?淇濊瘉 7200-tick 鍥炴斁鍝堝笇涓嶅彉銆?
     tick(inputs[0]);
     if (!twoPlayer_) { return; }
-    if (defeated_) { return; } // gameOver 后 P2 同样不再推进
-    // P2 存活且可操作:移动、跳跃、普攻。技能/消耗 MP 在双人首版不启用。
+    if (defeated_) { return; } // gameOver 鍚?P2 鍚屾牱涓嶅啀鎺ㄨ繘
+    tickSecondHero(inputs[1]);
+    // 鍙屼汉:P2 瀛樻椿鏃堕潬杩戝€掑湴鐨?P1 鑷姩澶嶆椿(涓?P2 澶嶆椿瀵圭О,鎭㈠ 30% 琛€)銆?
+    if (hero_.body.hp <= 0 && hero2_.body.hp > 0 &&
+        std::abs(feetX(hero_) - feetX(hero2_)) < 120 &&
+        std::abs(feetY(hero_) - feetY(hero2_)) < 120) {
+        hero_.body.hp = std::max(1, growth_.maxHp() * 30 / 100);
+        hero_.body.invulnerableTicks = 60;
+        setAction(hero_, SourceAction::Wait, 0, true);
+        hero_.body.vx = 0; hero_.body.vy = 0;
+        heroOver_ = false;
+        addWorldLight(SourceLightKind::AddHp);
+    }
+    // 鎽勫儚鏈?鍙屼汉璺熼殢涓や富瑙掔殑涓偣,闄愬埗鏈€澶ч棿璺濄€傛垬鏂椾粛浠?P1 鎵€鍦ㄥ尯鍩熼攣瀹氥€?
+    if (campaign_) {
+        const int minX = std::min(feetX(hero_), feetX(hero2_));
+        const int maxX = std::max(feetX(hero_), feetX(hero2_));
+        const int midX = (minX + maxX) / 2;
+        int screenX = midX - cameraX_;
+        if (screenX < 300) { cameraX_ += std::max(-10, screenX - 300); }
+        else if (screenX > 660) { cameraX_ += std::min(10, screenX - 660); }
+        // 闄愬埗涓や富瑙掓按骞抽棿璺濅笉瓒呰繃涓€涓垶鍙板(闃蹭竴浜哄嚭灞?銆?
+        if (maxX - minX > kStageWidth - 96) {
+            const int overflow = (maxX - minX) - (kStageWidth - 96);
+            hero2_.body.box.x -= overflow * (feetX(hero2_) > feetX(hero_) ? 1 : -1) / 2;
+            hero2_.body.box.x = std::max(0, std::min(level_.pixelWidth() - hero2_.body.box.w, hero2_.body.box.x));
+        }
+    }
+}
+
+void SourceScene::tickSecondHero(const InputFrame& input) {
     if (!advanceBlock(hero2_)) { return; }
-    const InputFrame& input = inputs[1];
     if (hero2_.body.invulnerableTicks > 0) { --hero2_.body.invulnerableTicks; }
     if (hero2_.body.hp <= 0) {
-        // 死亡:仍走物理与死亡动画,但不接受移动命令。
-        if (hero2_.lockTicks <= 0) { hero2_.body.vx = 0; }
-        move(hero2_);
-        animate(hero2_, false);
-        return;
+        // P2 鍊掍笅:杩涘叆鍊掍笅绛夊緟銆侾1 闈犺繎(鑴氱偣 120px 鍐?鑷姩澶嶆椿,鎭㈠ 30% 琛€銆?
+        // 澶嶆椿鍚庣粰鐭殏鏃犳晫,閬垮厤鍘熷湴鍐嶆銆?
+        if (hero2_.action != SourceAction::Dead) {
+            if (hero2_.body.grounded || hero2_.climbing) { setAction(hero2_, SourceAction::Dead, 25, true); }
+        } else if (hero2_.displayPhase >= 20) {
+            hero2_.body.hp = -1; // 鏍囪绛夊緟澶嶆椿,涓嶅啀鎾浜″姩鐢?
+        }
+        if (hero2_.body.hp == -1 &&
+            std::abs(feetX(hero_) - feetX(hero2_)) < 120 &&
+            std::abs(feetY(hero_) - feetY(hero2_)) < 120) {
+            hero2_.body.hp = std::max(1, growth2_.maxHp() * 30 / 100);
+            hero2_.body.invulnerableTicks = 60;
+            setAction(hero2_, SourceAction::Wait, 0, true);
+            hero2_.body.vx = 0; hero2_.body.vy = 0;
+            addWorldLight(SourceLightKind::AddHp);
+        }
+        if (hero2_.body.hp <= 0) {
+            if (hero2_.lockTicks <= 0) { hero2_.body.vx = 0; }
+            move(hero2_);
+            animate(hero2_, false);
+            --hero2_.comboTicks;
+            // 鍙屼汉:涓ゅ悕涓昏閮藉€掍笅鏃?涓嶇鍏堝悗)gameOver銆侾1 姝讳骸鏃惰嫢 P2 宸插€掍笅
+            // 鐨勫悓姝ユ儏褰㈢敱 animate 澶勭悊;杩欓噷鍏滃簳 P2 鍚庢鐨勫垎鏀€?
+            if (!defeated_ && heroOver_ && hero2_.action == SourceAction::Dead && hero2_.displayPhase >= 20) {
+                defeated_ = true;
+                hero2_.hitTicks = 0;
+                emit(SourceEventType::Defeat);
+            }
+            return;
+        }
     }
     const bool attack = input.attackHeld || input.attackPressed;
     const bool jump = input.jumpHeld || input.jumpPressed;
@@ -1296,7 +1390,7 @@ void SourceScene::tickCoop(const PlayerInputs& inputs) {
             if (!hero2_.body.grounded) {
                 setAction(hero2_, SourceAction::JumpAttack, 5);
             } else {
-                const auto action = SourceAction::Attack1; // 双人首版:普通攻击
+                const auto action = SourceAction::Attack1; // 鍙屼汉棣栫増:鏅€氭敾鍑?
                 if (setAction(hero2_, action, 7)) {
                     hero2_.comboCount = hero2_.comboTicks > 0 ? (hero2_.comboCount + 1) % 4 : 0;
                     hero2_.comboTicks = 20;
@@ -1331,22 +1425,22 @@ void SourceScene::tickCoop(const PlayerInputs& inputs) {
     }
     move(hero2_);
     animate(hero2_, false);
-    // P2 的普攻命中框:战士攻击1 在 phase 2 建立命中区间(与 P1 的
-    // animate(...,true) 分支一致,但独立实现以避免改动单人行进的哈希)。
+    // P2 鐨勬櫘鏀诲懡涓:鎴樺＋鏀诲嚮1 鍦?phase 2 寤虹珛鍛戒腑鍖洪棿(涓?P1 鐨?
+    // animate(...,true) 鍒嗘敮涓€鑷?浣嗙嫭绔嬪疄鐜颁互閬垮厤鏀瑰姩鍗曚汉琛岃繘鐨勫搱甯?銆?
     if (hero2_.action == SourceAction::Attack1 && hero2_.displayPhase == 2) {
         hero2_.frozenHit = {feetX(hero2_) + (hero2_.body.facing > 0 ? 0 : -100),
                             feetY(hero2_) - 40, 100, 30};
         hero2_.hitTicks = 3;
         hero2_.hitPower = hero2_.pAtt;
         hero2_.hitMagic = false;
-        hero2_.hitLight = 3; // 与 mainrole1 一致:lh3
+        hero2_.hitLight = 3; // 涓?mainrole1 涓€鑷?lh3
         hero2_.damageNumerator = 2;
         hero2_.knockbackX = 0; hero2_.knockbackY = 0;
         hero2_.hitCenter = feetX(hero2_);
     }
     --hero2_.comboTicks;
     if (hero2_.moveTimer > 0) { --hero2_.moveTimer; }
-    // P2 的普攻命中敌人:复用 dealHit 前的命中判定,但以 P2 为攻击方。
+    // P2 鐨勬櫘鏀诲懡涓晫浜?浠?P2 涓烘敾鍑绘柟,鍛戒腑鍚庢晫浜鸿幏寰楃粡楠岀敱鍑绘潃缁熶竴鍙戞斁銆?
     if (hero2_.hitTicks > 0) {
         if (campaign_) {
             for (auto& enemy : enemies_) {
@@ -1355,21 +1449,23 @@ void SourceScene::tickCoop(const PlayerInputs& inputs) {
         } else { hitEnemyWithP2(target_, nullptr); }
         --hero2_.hitTicks;
     }
-    // 摄像机:双人跟随两主角的中点,限制最大间距。战斗仍以 P1 所在区域锁定。
-    if (campaign_) {
-        const int minX = std::min(feetX(hero_), feetX(hero2_));
-        const int maxX = std::max(feetX(hero_), feetX(hero2_));
-        const int midX = (minX + maxX) / 2;
-        int screenX = midX - cameraX_;
-        if (screenX < 300) { cameraX_ += std::max(-10, screenX - 300); }
-        else if (screenX > 660) { cameraX_ += std::min(10, screenX - 660); }
-        // 限制两主角水平间距不超过一个舞台宽(防一人出屏)。
-        if (maxX - minX > kStageWidth - 96) {
-            const int overflow = (maxX - minX) - (kStageWidth - 96);
-            hero2_.body.box.x -= overflow * (feetX(hero2_) > feetX(hero_) ? 1 : -1) / 2;
-            hero2_.body.box.x = std::max(0, std::min(level_.pixelWidth() - hero2_.body.box.w, hero2_.body.box.x));
-        }
-    }
+}
+
+void SourceScene::damageHero2(int amount) {
+    // 鍙屼汉瑙勫垯:鏁屼汉瀵?P2 鐨勫彈鍑诲弽搴?涓?damageHero 涓€鑷翠絾鐙珛,閬垮厤鏀瑰崟浜哄搱甯屻€?
+    if (amount <= 0 || hero2_.body.hp <= 0 || hero2_.body.invulnerableTicks > 0) { return; }
+    hero2_.body.hp = std::max(0, hero2_.body.hp - amount);
+    hero2_.body.invulnerableTicks = 20;
+    hero2_.blockTicks = 3;
+    setAction(hero2_, SourceAction::Hurt, 5, true);
+}
+
+bool SourceScene::enemyTargetsSecondHero(const SourceEnemy& entry) const {
+    // 鍙屼汉:鏁屼汉浼樺厛鏀诲嚮鏇磋繎鐨勪富瑙?浠呭弻浜哄惎鐢?涓?P2 瀛樻椿)銆傝窛绂绘寜鑴氱偣绠椼€?
+    if (!twoPlayer_ || hero2_.body.hp <= 0) { return false; }
+    const int toHero = std::abs(feetX(hero_) - feetX(entry.actor));
+    const int toHero2 = std::abs(feetX(hero2_) - feetX(entry.actor));
+    return toHero2 <= toHero;
 }
 
 bool SourceScene::hitEnemyWithP2(SourceActor& target, bool* acquired) {
@@ -1377,7 +1473,7 @@ bool SourceScene::hitEnemyWithP2(SourceActor& target, bool* acquired) {
     if (target.body.hp > 0 && target.body.invulnerableTicks == 0 && sourceOverlap(hero2_.frozenHit, hurt)) {
         random_ ^= random_ << 13; random_ ^= random_ >> 17; random_ ^= random_ << 5;
         const double uniform = double(random_ >> 8) / 16777216.0;
-        // 与 hitEnemy 相同的 allrole.beHit 公式,P2 用战士模板的物理攻击。
+        // 涓?hitEnemy 鐩稿悓鐨?allrole.beHit 鍏紡,P2 鐢ㄦ垬澹ā鏉跨殑鐗╃悊鏀诲嚮銆?
         const int defense = hero2_.hitMagic ? target.mDef : target.pDef;
         const int damage = std::max(1, int((hero2_.hitPower - defense) * (hero2_.damageNumerator / 2.0) * (uniform + 10.0) / 10.0));
         target.body.hp = std::max(0, target.body.hp - damage);
@@ -1500,20 +1596,37 @@ void SourceScene::tickCampaign() {
         const auto& profile = littleRoleProfile(entry.kind);
         if (!advanceBlock(enemy)) { continue; }
         if (enemy.hitTicks > 0) {
-            Rect hurt = hero_.body.box; hurt.h -= 10;
-            if (hero_.body.hp > 0 && hero_.body.invulnerableTicks == 0 && sourceOverlap(enemy.frozenHit, hurt)) {
-                random_ ^= random_ << 13; random_ ^= random_ >> 17; random_ ^= random_ << 5;
-                const double uniform = double(random_ >> 8) / 16777216.0;
-                // littlerole1 dealPic attack: thisType "p" uses thisPAtt against
-                // pDef, "m" uses thisMAtt against mDef; hitMultiple is 1.
-                const int power = profile.magic ? profile.mAtt : profile.pAtt;
-                const int defense = profile.magic ? hero_.mDef : hero_.pDef;
-                const int damage = std::max(1, int((power - defense) * (uniform + 10.0) / 10.0));
-                hero_.body.hp = std::max(0, hero_.body.hp - damage);
-                hero_.body.invulnerableTicks = 20; hero_.blockTicks = 3; enemy.blockTicks = 3;
-                setAction(hero_, SourceAction::Hurt, 5, true);
-                addHitLight(enemy.frozenHit, hurt, 1, hero_.body.facing, damage, SourceWordStyle::W2);
-                emit(SourceEventType::Hit);
+            // 鍙屼汉:鑻?P2 鏄洿杩戠洰鏍囦笖瀛樻椿,鍛戒腑鍏堟墦 P2;鍚﹀垯鎵?P1(鍘熼€昏緫)銆?
+            if (enemyTargetsSecondHero(entry)) {
+                Rect hurt2 = hero2_.body.box; hurt2.h -= 10;
+                if (hero2_.body.hp > 0 && hero2_.body.invulnerableTicks == 0 && sourceOverlap(enemy.frozenHit, hurt2)) {
+                    random_ ^= random_ << 13; random_ ^= random_ >> 17; random_ ^= random_ << 5;
+                    const double uniform = double(random_ >> 8) / 16777216.0;
+                    const int power = profile.magic ? profile.mAtt : profile.pAtt;
+                    const int defense2 = profile.magic ? hero2_.mDef : hero2_.pDef;
+                    const int damage = std::max(1, int((power - defense2) * (uniform + 10.0) / 10.0));
+                    hero2_.body.hp = std::max(0, hero2_.body.hp - damage);
+                    hero2_.body.invulnerableTicks = 20; hero2_.blockTicks = 3; enemy.blockTicks = 3;
+                    setAction(hero2_, SourceAction::Hurt, 5, true);
+                    addHitLight(enemy.frozenHit, hurt2, 1, hero2_.body.facing, damage, SourceWordStyle::W2);
+                    emit(SourceEventType::Hit);
+                }
+            } else {
+                Rect hurt = hero_.body.box; hurt.h -= 10;
+                if (hero_.body.hp > 0 && hero_.body.invulnerableTicks == 0 && sourceOverlap(enemy.frozenHit, hurt)) {
+                    random_ ^= random_ << 13; random_ ^= random_ >> 17; random_ ^= random_ << 5;
+                    const double uniform = double(random_ >> 8) / 16777216.0;
+                    // littlerole1 dealPic attack: thisType "p" uses thisPAtt against
+                    // pDef, "m" uses thisMAtt against mDef; hitMultiple is 1.
+                    const int power = profile.magic ? profile.mAtt : profile.pAtt;
+                    const int defense = profile.magic ? hero_.mDef : hero_.pDef;
+                    const int damage = std::max(1, int((power - defense) * (uniform + 10.0) / 10.0));
+                    hero_.body.hp = std::max(0, hero_.body.hp - damage);
+                    hero_.body.invulnerableTicks = 20; hero_.blockTicks = 3; enemy.blockTicks = 3;
+                    setAction(hero_, SourceAction::Hurt, 5, true);
+                    addHitLight(enemy.frozenHit, hurt, 1, hero_.body.facing, damage, SourceWordStyle::W2);
+                    emit(SourceEventType::Hit);
+                }
             }
             // littlerole1 hits teamArr in order; the pet is a second target.
             damagePetFromEnemy(entry);
@@ -1528,11 +1641,16 @@ void SourceScene::tickCampaign() {
                 giveExperience(profile.exp);
                 // fightMain.giveExp hands the pet the same amount.
                 givePetExperience(profile.exp);
+                // 鍙屼汉:鍑绘潃缁忛獙鐢?P1 涓?P2 瀵瑰崐鍏变韩;P2 鐙珛鎴愰暱銆?
+                if (twoPlayer_ && profile.exp > 0) { addHero2Experience(profile.exp / 2); }
             }
         } else if (enemy.lockTicks <= 0) {
-            const int dx = feetX(hero_) - feetX(enemy), dy = feetY(hero_) - feetY(enemy);
+            // 鍙屼汉:鏀诲嚮/杩借釜鏈€杩戠殑涓昏(P2 瀛樻椿鏃跺彲鑳芥瘮 P1 鏇磋繎)銆?
+            int tx = feetX(hero_), ty = feetY(hero_);
+            if (enemyTargetsSecondHero(entry)) { tx = feetX(hero2_); ty = feetY(hero2_); }
+            const int dx = tx - feetX(enemy), dy = ty - feetY(enemy);
             // searchCurTar keeps an existing curTar; otherwise only l3 has a
-            // non-zero 100x40 search box. l1/l2 never acquire the hero.
+            // non-zero 100x40 search box. l1/l2 never acquire either hero.
             if (!entry.acquired && profile.searchX > 0 && profile.searchY > 0 &&
                 std::abs(dx) < profile.searchX && std::abs(dy) < profile.searchY) {
                 entry.acquired = true;
@@ -1541,13 +1659,13 @@ void SourceScene::tickCampaign() {
             if (entry.acquired) {
                 enemy.body.facing = dx < 0 ? -1 : 1;
                 // searchCurTar keeps the target; attack() is called when within
-                // defAttAreaX + the hero's beHitRight and defAttAreaY.
+                // defAttAreaX + the target's beHitRight and defAttAreaY.
                 const int range = profile.attackX + 15;
                 if (std::abs(dx) > range || std::abs(dy) > profile.attackY) {
                     // l4/l5/l15 use allrole.moveToTar with jumpSpeed -30.
                     // Keep the established l1..3 behavior unchanged.
                     if (entry.kind == 4 || entry.kind == 5 || entry.kind == 15) {
-                        enemyMoveToTarget(enemy, feetX(hero_), feetY(hero_), profile.speed, -30);
+                        enemyMoveToTarget(enemy, tx, ty, profile.speed, -30);
                     } else {
                         enemy.body.vx = (dx < 0 ? -1 : 1) * profile.speed;
                     }
@@ -2927,6 +3045,312 @@ bool SourceScene::atExit() const {
     const int x = feetX(hero_), y = feetY(hero_);
     const int exitX = door.x * 40, exitY = door.y * 40;
     return exitReady() && x >= exitX && x <= exitX + 40 && y >= exitY && y <= exitY + 40;
+}
+
+// ---------------------------------------------------------------------------
+// 纭畾鎬у揩鐓?搂4.2)銆俿nap() 閲嶈浇鎶婃瘡涓彲搴忓垪鍖栫粨鏋勯€愬瓧娈靛啓鍏?璇诲嚭,璋冪敤椤哄簭
+// 蹇呴』涓ユ牸瀵圭О;鏂板瀛楁鍔″繀鍚屾椂鏀瑰啓鍏ヤ笌璇诲彇涓や晶,鍚﹀垯鍥炴粴浼氳鍒伴敊浣嶆暟鎹€?
+// 瑙嗚涓撶敤鐨?hitWords_ 涓?hitLightPoints_ 涓嶅弬涓庡揩鐓?瀹冧滑鐢ㄧ嫭绔嬮殢鏈烘暟銆佹瘡甯?
+// 娓呯┖,涓斾笉褰卞搷鍚庣画 tick 鐨勭‘瀹氭€?銆?
+//
+// 妯℃澘 Trick:snapStruct<Sink>(sink, value) 瀵?const 鍊?鍐欏叆)涓庨潪 const 鍊?
+// (璇诲彇)閮借兘瀹炰緥鍖栤€斺€斿啓鍏ヤ晶 const T& 缁戝畾鍒版寜鍊煎弬鏁?璇诲彇渚?T& 缁戝畾鍒板紩鐢ㄣ€?
+namespace {
+
+template <typename Sink, typename T>
+void snapStruct(Sink& sink, T&& value) {
+    snap(sink, value.body.box.x); snap(sink, value.body.box.y);
+    snap(sink, value.body.box.w); snap(sink, value.body.box.h);
+    snap(sink, value.body.vx); snap(sink, value.body.vy);
+    snap(sink, value.body.hp); snap(sink, value.body.facing);
+    snap(sink, value.body.invulnerableTicks);
+    snap(sink, value.body.grounded);
+    snap(sink, value.body.state);
+    snap(sink, value.body.hitThisAttack);
+}
+
+template <typename Sink, typename T>
+void snapLight(Sink& sink, T&& light) {
+    snap(sink, light.kind); snap(sink, light.frame);
+    snap(sink, light.x); snap(sink, light.y); snap(sink, light.facing); snap(sink, light.world);
+}
+
+template <typename Sink, typename T>
+void snapActor(Sink& sink, T&& actor) {
+    snapStruct(sink, actor);
+    snap(sink, actor.action);
+    snap(sink, actor.phase); snap(sink, actor.displayPhase);
+    snap(sink, actor.lockTicks); snap(sink, actor.blockTicks);
+    snap(sink, actor.hitTicks); snap(sink, actor.comboTicks);
+    snap(sink, actor.comboCount); snap(sink, actor.command);
+    snap(sink, actor.moveTimer); snap(sink, actor.moveNum); snap(sink, actor.moveDirect);
+    snap(sink, actor.mp);
+    snap(sink, actor.pAtt); snap(sink, actor.pDef); snap(sink, actor.mAtt); snap(sink, actor.mDef);
+    snap(sink, actor.hitPower); snap(sink, actor.hitMagic);
+    snap(sink, actor.spriteFrame);
+    snap(sink, actor.stopKnockbackOnFloor);
+    snap(sink, actor.climbing);
+    snap(sink, actor.skill2Falling);
+    snap(sink, actor.frozenHit.x); snap(sink, actor.frozenHit.y);
+    snap(sink, actor.frozenHit.w); snap(sink, actor.frozenHit.h);
+    snap(sink, actor.damageNumerator); snap(sink, actor.knockbackX);
+    snap(sink, actor.knockbackY); snap(sink, actor.hitCenter);
+    snap(sink, actor.hitLight);
+    snap(sink, actor.hitBlockTime); snap(sink, actor.protectTicks); snap(sink, actor.hurtActionTicks);
+    snap(sink, actor.hitLeft); snap(sink, actor.hitRight); snap(sink, actor.hitTop); snap(sink, actor.hitBottom);
+    snap(sink, actor.hitStick);
+    snapLight(sink, actor.specialLight);
+}
+
+template <typename Sink, typename T>
+void snapEnemy(Sink& sink, T&& entry) {
+    snapActor(sink, entry.actor);
+    snap(sink, entry.kind); snap(sink, entry.maxHp); snap(sink, entry.freeTimer);
+    snap(sink, entry.itemNum); snap(sink, entry.id);
+    snap(sink, entry.acquired); snap(sink, entry.arenaLocked);
+    snap(sink, entry.special);
+    snap(sink, entry.storedPower); snap(sink, entry.storedMultipleTenths); snap(sink, entry.storedMagic);
+    snap(sink, entry.helpEnemy);
+    snap(sink, entry.tarKind);
+}
+
+template <typename Sink, typename T>
+void snapItem(Sink& sink, T&& item) {
+    snap(sink, item.kind); snap(sink, item.id);
+    snap(sink, item.x); snap(sink, item.y);
+    snap(sink, item.vx); snap(sink, item.vy);
+    snap(sink, item.fadeTicks);
+    snap(sink, item.equip.id); snap(sink, item.equip.enhance);
+    std::uint32_t propCount = std::uint32_t(item.equip.randomProps.size());
+    snap(sink, propCount);
+    if constexpr (std::is_same_v<Sink, SnapshotReader>) {
+        if (propCount > 32u) { return; }
+        item.equip.randomProps.resize(propCount);
+    }
+    for (std::uint32_t i = 0; i < propCount && i < item.equip.randomProps.size(); ++i) {
+        snap(sink, item.equip.randomProps[std::size_t(i)]);
+    }
+    snap(sink, item.site); snap(sink, item.collected);
+}
+
+template <typename Sink, typename T>
+void snapProjectile(Sink& sink, T&& p) {
+    snap(sink, p.x); snap(sink, p.y); snap(sink, p.vx); snap(sink, p.vy);
+    snap(sink, p.facing); snap(sink, p.frame); snap(sink, p.ticks);
+    snap(sink, p.kind); snap(sink, p.rotation); snap(sink, p.tarTarget);
+    snap(sink, p.skill); snap(sink, p.owner); snap(sink, p.sourceEnemy);
+    snap(sink, p.power); snap(sink, p.multipleTenths);
+    snap(sink, p.hitWidth); snap(sink, p.hitHeight); snap(sink, p.hitTop);
+    snap(sink, p.knockX); snap(sink, p.knockY);
+    snap(sink, p.magic); snap(sink, p.onceHit);
+}
+
+template <typename Sink, typename T>
+void snapEquipment(Sink& sink, T&& item) {
+    snap(sink, item.id); snap(sink, item.enhance);
+    std::uint32_t count = std::uint32_t(item.randomProps.size());
+    snap(sink, count);
+    if constexpr (std::is_same_v<Sink, SnapshotReader>) {
+        if (count > 32u) { return; }
+        item.randomProps.resize(count);
+    }
+    for (std::uint32_t i = 0; i < count && i < item.randomProps.size(); ++i) {
+        snap(sink, item.randomProps[std::size_t(i)]);
+    }
+}
+
+template <typename Sink, typename T>
+void snapPetRecord(Sink& sink, T&& pet) {
+    snap(sink, pet.id); snap(sink, pet.level); snap(sink, pet.exp);
+}
+
+template <typename Sink, typename T>
+void snapBattlePet(Sink& sink, T&& pet) {
+    snap(sink, pet.active); snap(sink, pet.over);
+    snapPetRecord(sink, pet.record);
+    snap(sink, pet.formIndex);
+    snap(sink, pet.maxHp); snap(sink, pet.maxMp); snap(sink, pet.hp); snap(sink, pet.mp);
+    snap(sink, pet.pAtt); snap(sink, pet.pDef); snap(sink, pet.mAtt); snap(sink, pet.mDef);
+    snap(sink, pet.x); snap(sink, pet.y); snap(sink, pet.vx); snap(sink, pet.vy);
+    snap(sink, pet.facing); snap(sink, pet.grounded);
+    snap(sink, pet.action);
+    snap(sink, pet.phase); snap(sink, pet.lockTicks); snap(sink, pet.spriteFrame);
+    snap(sink, pet.targetEnemy);
+    snap(sink, pet.invulnerableTicks); snap(sink, pet.hitTicks);
+    snap(sink, pet.frozenHit.x); snap(sink, pet.frozenHit.y);
+    snap(sink, pet.frozenHit.w); snap(sink, pet.frozenHit.h);
+    snap(sink, pet.hitPower); snap(sink, pet.damageNumerator);
+    snap(sink, pet.knockbackX); snap(sink, pet.knockbackY); snap(sink, pet.hitCenter);
+    snap(sink, pet.hitMagic);
+    snap(sink, pet.healTarget);
+    snapLight(sink, pet.specialLight);
+}
+
+// 搴忓垪杈呭姪:鍐欏叆渚ф帴鍙?const 瀹瑰櫒,璇诲彇渚ф寜鏁伴噺閲嶅缓銆傚鍣ㄥ昂瀵镐笂闄愰槻姝㈡崯鍧?
+// 鏁版嵁瑙﹀彂瓒呭ぇ鍒嗛厤銆?
+template <typename Sink, typename T, typename Fn>
+void snapSequence(Sink& sink, std::vector<T>& container, Fn element) {
+    std::uint32_t count = std::uint32_t(container.size());
+    snap(sink, count);
+    if constexpr (std::is_same_v<Sink, SnapshotWriter>) {
+        for (const T& item : container) { element(sink, item); }
+    } else {
+        if (count > 100000u) { return; }
+        container.resize(count);
+        for (T& item : container) { element(sink, item); }
+    }
+}
+
+} // namespace
+
+// 蹇収榄旀暟/鐗堟湰:鏍煎紡鍙樻洿鏃堕€掑鐗堟湰鍙?鏃у揩鐓т細琚?applySnapshot 鎷掔粷銆?
+namespace {
+constexpr std::uint32_t kSnapshotMagic = 0x4B534852u; // 'HRSK'
+constexpr std::uint32_t kSnapshotVersion = 1;
+
+// 鍐欏叆/璇诲彇鍏辩敤鐨勪竴娈电姸鎬佸簭鍒椼€傛ā鏉夸繚璇佷袱渚у瓧娈甸『搴忓畬鍏ㄤ竴鑷淬€?
+template <typename Sink>
+void snapSceneCore(Sink& sink,
+                   SourceActor& hero, SourceActor& target, SourceActor& hero2,
+                   bool& twoPlayer, HeroGrowth& growth, HeroGrowth& growth2, int& reviveTicks,
+                   std::uint32_t& ticks, std::uint32_t& random, int& hits,
+                   bool& cleared, bool& heroOver, bool& defeated, int& cameraX, int& winFrames,
+                   SourceLight& heroLight, std::vector<SourceLight>& lights,
+                   int& shakeTimer, int& shakeY, int& shakeHold, int& shakeBaseCameraX,
+                   std::uint32_t& shakeStartTick, LevelWaves& waves,
+                   std::vector<SourceEnemy>& enemies, int& enemySerial,
+                   std::vector<SourceItem>& items, std::vector<SourceProjectile>& projectiles,
+                   std::vector<Equipment>& equipment, std::vector<Equipment>& inventory,
+                   std::vector<int>& materials, std::vector<Pet>& pets, int& activePet,
+                   SourcePet& pet, std::vector<int>& foot) {
+    snapActor(sink, hero);
+    snapActor(sink, target);
+    snap(sink, twoPlayer);
+    snapActor(sink, hero2);
+    // 鎴愰暱:绛夌骇/缁忛獙/瑁呭鍔犳垚閫愰」淇濆瓨,璇诲彇渚х敤 setProgress/setEquipmentBonus 鍥炲～銆?
+    int growthLevel = growth.level(), growthExp = growth.experience();
+    int growthHp = growth.equipmentHp(), growthMp = growth.equipmentMp();
+    snap(sink, growthLevel); snap(sink, growthExp); snap(sink, growthHp); snap(sink, growthMp);
+    growth.setProgress(growthLevel, growthExp); growth.setEquipmentBonus(growthHp, growthMp);
+    int growth2Level = growth2.level(), growth2Exp = growth2.experience();
+    int growth2Hp = growth2.equipmentHp(), growth2Mp = growth2.equipmentMp();
+    snap(sink, growth2Level); snap(sink, growth2Exp); snap(sink, growth2Hp); snap(sink, growth2Mp);
+    growth2.setProgress(growth2Level, growth2Exp); growth2.setEquipmentBonus(growth2Hp, growth2Mp);
+    snap(sink, reviveTicks);
+
+    snap(sink, ticks); snap(sink, random); snap(sink, hits);
+    snap(sink, cleared); snap(sink, heroOver); snap(sink, defeated);
+    snap(sink, cameraX); snap(sink, winFrames);
+    snapLight(sink, heroLight);
+    snapSequence(sink, lights, [](auto& s, auto& light) { snapLight(s, light); });
+    snap(sink, shakeTimer); snap(sink, shakeY); snap(sink, shakeHold);
+    snap(sink, shakeBaseCameraX); snap(sink, shakeStartTick);
+
+    // 娉㈡娓告爣:鍑烘€繘搴︿笌鐗规畩鏁屼汉闃熷垪銆?
+    LevelWaves::WaveState waveState = waves.waveState();
+    snap(sink, waveState.specialNext); snap(sink, waveState.next); snap(sink, waveState.active);
+    snap(sink, waveState.pending); snap(sink, waveState.left); snap(sink, waveState.right);
+    snap(sink, waveState.activeCount); snap(sink, waveState.locked);
+    for (auto& type : waveState.activeTypes) { snap(sink, type); }
+    waves.restoreWaveState(waveState);
+
+    snapSequence(sink, enemies, [](auto& s, auto& entry) { snapEnemy(s, entry); });
+    snap(sink, enemySerial);
+    snapSequence(sink, items, [](auto& s, auto& item) { snapItem(s, item); });
+    snapSequence(sink, projectiles, [](auto& s, auto& p) { snapProjectile(s, p); });
+    snapSequence(sink, equipment, [](auto& s, auto& item) { snapEquipment(s, item); });
+    snapSequence(sink, inventory, [](auto& s, auto& item) { snapEquipment(s, item); });
+
+    std::uint32_t materialCount = std::uint32_t(materials.size());
+    snap(sink, materialCount);
+    if constexpr (std::is_same_v<Sink, SnapshotReader>) {
+        if (materialCount > 4096u) { return; }
+        materials.resize(materialCount);
+    }
+    for (std::uint32_t i = 0; i < materialCount && i < materials.size(); ++i) {
+        snap(sink, materials[std::size_t(i)]);
+    }
+
+    snapSequence(sink, pets, [](auto& s, auto& p) { snapPetRecord(s, p); });
+    snap(sink, activePet);
+    snapBattlePet(sink, pet);
+
+    // 鍧￠潰 footY:涓庡湴褰㈡牸鏁伴噺鐩稿悓,绉诲姩鏃朵細琚啓鍏ュ苟璺ㄥ抚淇濈暀銆?
+    std::uint32_t footCount = std::uint32_t(foot.size());
+    snap(sink, footCount);
+    if constexpr (std::is_same_v<Sink, SnapshotReader>) {
+        if (footCount > 100000u) { return; }
+        foot.resize(footCount);
+    }
+    for (std::uint32_t i = 0; i < footCount && i < foot.size(); ++i) {
+        snap(sink, foot[std::size_t(i)]);
+    }
+}
+
+} // namespace
+
+void SourceScene::captureSnapshot(std::vector<std::uint8_t>& out) const {
+    SnapshotWriter writer;
+    writer.putU32(kSnapshotMagic);
+    writer.putU32(kSnapshotVersion);
+    writer.putU64(level_.identity());
+    // 鍏ㄩ儴瀛楁鍦?const 瑙嗗浘涓婂啓鍏ャ€俢onst_cast 浠呯敤浜庢妸鍚屼竴涓?snapSceneCore
+    // 妯℃澘鍚屾椂鐢ㄤ簬"璇诲彇鎭㈠"(闇€瑕侀潪 const 寮曠敤)杩欎竴渚?鍐欎晶鍙涓嶆敼銆?
+    auto& self = const_cast<SourceScene&>(*this);
+    std::vector<int> foot = level_.footState();
+    snapSceneCore(writer, self.hero_, self.target_, self.hero2_, self.twoPlayer_,
+                  self.growth_, self.growth2_, self.reviveTicks_, self.ticks_, self.random_, self.hits_,
+                  self.cleared_, self.heroOver_, self.defeated_, self.cameraX_, self.winFrames_,
+                  self.heroLight_, self.lights_, self.shakeTimer_, self.shakeY_, self.shakeHold_,
+                  self.shakeBaseCameraX_, self.shakeStartTick_, self.waves_, self.enemies_,
+                  self.enemySerial_, self.items_, self.projectiles_, self.equipment_, self.inventory_,
+                  self.materials_, self.pets_, self.activePet_, self.pet_, foot);
+    out = writer.take();
+}
+
+bool SourceScene::applySnapshot(const std::vector<std::uint8_t>& bytes) {
+    SnapshotReader reader(bytes);
+    if (reader.getU32() != kSnapshotMagic) { return false; }
+    if (reader.getU32() != kSnapshotVersion) { return false; }
+    if (reader.getU64() != level_.identity()) { return false; }
+    std::vector<int> foot = level_.footState();
+    bool twoPlayer = twoPlayer_;
+    snapSceneCore(reader, hero_, target_, hero2_, twoPlayer, growth_, growth2_,
+                  reviveTicks_, ticks_, random_, hits_, cleared_, heroOver_, defeated_, cameraX_,
+                  winFrames_, heroLight_, lights_, shakeTimer_, shakeY_, shakeHold_,
+                  shakeBaseCameraX_, shakeStartTick_, waves_, enemies_, enemySerial_, items_,
+                  projectiles_, equipment_, inventory_, materials_, pets_, activePet_, pet_, foot);
+    if (!reader.ok() || !reader.atEnd()) { return false; }
+    twoPlayer_ = twoPlayer;
+    if (!level_.restoreFootState(foot)) { return false; }
+    return true;
+}
+
+std::uint64_t SourceScene::coopStateHash() const {
+    // 先取单人的 stateHash(含关卡身份、P1、敌人、波次、掉落、摄像机等),再折叠
+    // P2 与 P2 的成长。字段选取与 stateHash 中的 actor 部分保持一致,便于对照。
+    std::uint64_t hash = stateHash();
+    const auto add = [&hash](std::uint32_t value) {
+        for (int i = 0; i < 4; ++i) { hash = (hash ^ (value & 255)) * 1099511628211ull; value >>= 8; }
+    };
+    add(static_cast<std::uint32_t>(int(twoPlayer_)));
+    const Actor& body = hero2_.body;
+    for (int value : {body.box.x, body.box.y, body.box.w, body.box.h, body.vx, body.vy, body.hp,
+                      body.facing, body.invulnerableTicks, int(body.grounded), int(body.state),
+                      int(hero2_.action), hero2_.phase, hero2_.displayPhase, hero2_.lockTicks,
+                      hero2_.blockTicks, hero2_.hitTicks, hero2_.comboTicks, hero2_.comboCount,
+                      hero2_.command, hero2_.spriteFrame, hero2_.mp, int(hero2_.stopKnockbackOnFloor),
+                      int(hero2_.skill2Falling), hero2_.pAtt, hero2_.pDef, hero2_.mAtt, hero2_.mDef,
+                      hero2_.hitPower, int(hero2_.hitMagic), hero2_.moveTimer, hero2_.moveNum,
+                      hero2_.moveDirect, hero2_.frozenHit.x, hero2_.frozenHit.y, hero2_.frozenHit.w,
+                      hero2_.frozenHit.h, hero2_.damageNumerator, hero2_.knockbackX, hero2_.knockbackY,
+                      hero2_.hitCenter, hero2_.protectTicks, hero2_.hitLeft, hero2_.hitRight,
+                      hero2_.hitTop, hero2_.hitBottom, int(hero2_.hitStick),
+                      int(hero2_.specialLight.kind), hero2_.specialLight.frame,
+                      growth2_.level(), growth2_.experience(), reviveTicks_}) {
+        add(static_cast<std::uint32_t>(value));
+    }
+    return hash;
 }
 
 std::uint64_t SourceScene::stateHash() const {

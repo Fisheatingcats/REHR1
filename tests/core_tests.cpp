@@ -276,10 +276,30 @@ int main(int argc, char** argv) {
     menu.setSelection(1);
     check(menu.activate() == EntryCommand::OpenTwo && menu.page() == EntryPage::Two && menu.itemCount() == EntryMenu::kTwoItems,
           "two player opens its own submenu");
+    // 双人子菜单:0 本地双人,1 局域网联机,2 返回。
     check(menu.activate() == EntryCommand::NewGame, "two player new game is reported separately");
     menu.move(1);
-    check(menu.activate() == EntryCommand::Continue, "two player continue is reported");
-    menu.move(1);
+    check(menu.activate() == EntryCommand::OpenLan && menu.page() == EntryPage::LanMenu,
+          "two player LAN entry opens the network submenu");
+    // 局域网子菜单:0 创建房间,1 加入房间,2 返回。
+    check(menu.activate() == EntryCommand::LanHostRoom && menu.page() == EntryPage::LanMenu,
+          "LAN create room is reported");
+    menu.setSelection(1);
+    check(menu.activate() == EntryCommand::LanClientFind && menu.page() == EntryPage::LanClient,
+          "LAN join opens the room list");
+    check(menu.activate() == EntryCommand::Back && menu.page() == EntryPage::LanMenu,
+          "back from the room list returns to the network submenu");
+    menu.setSelection(1); // 加入行
+    menu.activate();      // 再次进入房间列表(空),selection 归 0
+    check(menu.page() == EntryPage::LanClient, "join re-opens the empty room list");
+    check(menu.activate() == EntryCommand::Back && menu.page() == EntryPage::LanMenu,
+          "empty room list back returns to the network submenu");
+    menu.setSelection(2);
+    check(menu.activate() == EntryCommand::Back && menu.page() == EntryPage::Main,
+          "LAN back returns to the main menu");
+    menu.setSelection(1);
+    check(menu.activate() == EntryCommand::OpenTwo, "re-open two player for the remaining checks");
+    menu.setSelection(2);
     check(menu.activate() == EntryCommand::Back && menu.page() == EntryPage::Main, "two player back returns to the main menu");
     menu.setSelection(2);
     check(menu.activate() == EntryCommand::Settings, "key settings is reported as a separate action");

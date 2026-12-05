@@ -13,9 +13,12 @@ LockstepSession::LockstepSession(NetConfig config, GameHooks hooks)
     if (config_.localPlayer < 0 || config_.localPlayer >= config_.playerCount) { config_.localPlayer = 0; }
     if (config_.rollbackWindowTicks < 1) { config_.rollbackWindowTicks = 1; }
     // 初始状态也保留一份快照,这样最早期的分歧也能一路回滚到场景初始状态。
+    // 空快照(例如场景尚未载入)会被跳过,避免把无效状态当作回滚点。
     if (hooks_.saveFn) {
         std::vector<std::uint8_t> state = hooks_.saveFn();
-        if (int(state.size()) <= config_.maxSnapshotBytes) { pushSnapshot(0, std::move(state)); }
+        if (!state.empty() && int(state.size()) <= config_.maxSnapshotBytes) {
+            pushSnapshot(0, std::move(state));
+        }
     }
 }
 
@@ -89,12 +92,23 @@ void LockstepSession::runTick(std::uint32_t tick) {
     // 超过预算时跳过。
     if (hooks_.saveFn) {
         std::vector<std::uint8_t> state = hooks_.saveFn();
-        if (state.size() <= std::size_t(config_.maxSnapshotBytes)) {
+        if (!state.empty() && state.size() <= std::size_t(config_.maxSnapshotBytes)) {
             pushSnapshot(tick, std::move(state));
         }
     }
+    // 记录"进入 tick T 之前"的哈希,与 HASH_CHECK 的约定一致。
+    recordHash(tick, currentHash());
     hooks_.tickFn(frames);
     ++stats_.ticksSimulated;
+}
+
+void LockstepSession::recordHash(std::uint32_t tick, std::uint64_t hash) {
+    if (hashHistory_.size() < kHashHistoryTicks) {
+        hashHistory_.push_back({tick, hash});
+    } else {
+        hashHistory_[hashHistoryHead_] = {tick, hash};
+        hashHistoryHead_ = (hashHistoryHead_ + 1) % kHashHistoryTicks;
+    }
 }
 
 void LockstepSession::pushSnapshot(std::uint32_t tick, std::vector<std::uint8_t>&& state) {
@@ -160,6 +174,9 @@ bool LockstepSession::adoptRemoteSnapshot(std::uint32_t tick, const std::vector<
     if (!hooks_.restoreFn) { return false; }
     if (!hooks_.restoreFn(state)) { return false; }
     nextTick_ = tick;
+    // 显示游标不能留在被采纳 tick 的后面,否则后续本机输入会全部被当作
+    // "已模拟过的 tick"丢弃,会话从此不再推进。
+    if (localCursor_ < tick) { localCursor_ = tick; }
     snapshots_.clear();
     pushSnapshot(tick, std::vector<std::uint8_t>(state));
     // 忘记被采纳 tick 之前缓冲的输入。

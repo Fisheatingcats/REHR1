@@ -9,6 +9,9 @@
 #include "game/progress.hpp"
 #include "game/role_selection.hpp"
 #include "game/entry_menu.hpp"
+#include "game/net_lan.hpp"
+#include "game/net_session.hpp"
+#include "platform/net_udp.hpp"
 #include "game/input_mapping.hpp"
 #include "game/settings.hpp"
 #include "game/save_repository.hpp"
@@ -1526,6 +1529,59 @@ void drawEntryMenu(SDL_Renderer* renderer, const EntryAssets& entry, int pageInd
         fill(renderer, {252, 548, 456, 30}, {13, 22, 34, 230});
         text(renderer, 268, 557, notice, 1, gold);
     }
+}
+
+// 局域网菜单页(主机/客机)。原版 Flash 没有联机,这里用菜单底图 + 文本行
+// 绘制:主机页显示房间状态与端口;客机页列出扫描到的房间。选中行高亮。
+void drawLanMenuPage(SDL_Renderer* renderer, const EntryAssets& entry, int artIndex,
+                     const EntryMenu& menu, const std::vector<std::pair<NetAddress, LanAdvertiseInfo>>& rooms,
+                     const char* status, const Font& font, bool gamepadMode) {
+    SDL_RenderCopy(renderer, entry.background, nullptr, nullptr);
+    SDL_RenderCopy(renderer, entry.pages[artIndex], nullptr, &entry.pageDest[artIndex]);
+    fill(renderer, {8, 8, 944, 22}, {10, 10, 14, 205});
+    fill(renderer, {330, 200, 560, 300}, {12, 16, 24, 225});
+    color(renderer, {194, 140, 68, 255});
+    const SDL_Rect border{330, 200, 560, 300};
+    SDL_RenderDrawRect(renderer, &border);
+    auto drawText = [&](const char* str, int x, int y, SDL_Color tint, int px) {
+        if (font.ready()) { font.draw(renderer, str, x, y, tint, px); }
+        else { text(renderer, x, y, str, 1, tint); }
+    };
+    drawText(menu.page() == EntryPage::LanMenu ? "LOCAL NETWORK" : "LAN ROOMS",
+             350, 214, gold, 18);
+    int rowY = 252;
+    if (menu.page() == EntryPage::LanMenu) {
+        const char* labels[3] = {"CREATE ROOM (HOST)", "JOIN ROOM (CLIENT)", "BACK"};
+        for (int i = 0; i < 3; ++i) {
+            const bool sel = menu.selection() == i;
+            drawText(labels[i], 366, rowY + i * 40, sel ? white : SDL_Color{170, 186, 204, 255}, 16);
+            if (sel) { drawText(">", 348, rowY + i * 40, gold, 16); }
+        }
+    } else {
+        // 客机页:房间列表 + "扫描中…" 状态 + 返回。
+        const int roomCount = menu.lanRoomCount();
+        if (roomCount == 0) {
+            drawText("no rooms found yet...", 366, rowY, SDL_Color{150, 164, 180, 255}, 15);
+        }
+        for (int i = 0; i < roomCount && i < 6; ++i) {
+            const bool sel = menu.selection() == i;
+            char line[128];
+            std::snprintf(line, sizeof(line), "%s  (Lv %u%s)",
+                          rooms[std::size_t(i)].second.hostName.c_str(),
+                          unsigned(rooms[std::size_t(i)].second.levelId),
+                          rooms[std::size_t(i)].second.playerCount >= 2 ? ", FULL" : "");
+            drawText(line, 366, rowY + i * 32, sel ? white : SDL_Color{170, 186, 204, 255}, 15);
+            if (sel) { drawText(">", 348, rowY + i * 32, gold, 15); }
+        }
+        const int backY = rowY + 6 * 32 + 8;
+        const bool backSel = menu.lanSelectedRoom() < 0;
+        drawText("BACK", 366, backY, backSel ? white : SDL_Color{170, 186, 204, 255}, 15);
+        if (backSel) { drawText(">", 348, backY, gold, 15); }
+    }
+    if (status && *status) { drawText(status, 350, 470, gold, 13); }
+    const char* footer = gamepadMode ? "D-Pad: Select   A: OK   B: Back"
+                                     : "UP/DOWN SELECT  ENTER OK  ESC BACK";
+    drawText(footer, 350, 486, muted, 12);
 }
 
 // Original help panel with its three-frame helpMC. Prev/next wrap around the
@@ -3324,6 +3380,9 @@ int main(int argc, char** argv) {
     }
 #endif
     int smokeFrames = 0;
+    // 联机无头自测:按仿真 tick 数而非显示帧数结束,便于两端在同一 tick 上
+    // 对比哈希(联机时仿真 tick 会因握手/载入而滞后于显示帧)。
+    int smokeTicks = 0;
     bool smokeEntry = false;
     // --smoke-continue drives menu1 -> menu3 (Continue) and restores the save.
     bool smokeContinue = false;
@@ -3412,6 +3471,11 @@ int main(int argc, char** argv) {
     // 外部资源包路径（如 sdmc:/switch/hero-road/resources.bin）。为空时保持
     // 历史上按目录读取素材的行为，桌面端调试与旧的冒烟测试不受影响。
     const char* packPath = nullptr;
+    // 联机调试:--lan-host PORT / --lan-client HOST PORT。进入 Play 后立即
+    // 按此模式建立会话(跳过菜单),共用同一套 LAN 逻辑。
+    int lanDebugMode = 0;
+    std::uint16_t lanDebugPort = 24024;
+    const char* lanDebugHost = nullptr;
     bool smokePet = false;
     std::vector<Pet> petGrants;
     for (int i = 1; i < argc; ++i) {
@@ -3420,6 +3484,11 @@ int main(int argc, char** argv) {
             const long value = std::strtol(argv[++i], &end, 10);
             if (*end || value < 1 || value > 1000000) { std::fprintf(stderr, "Invalid smoke frame count\n"); return 2; }
             smokeFrames = int(value);
+        } else if (std::strcmp(argv[i], "--smoke-ticks") == 0 && i + 1 < argc) {
+            char* end = nullptr;
+            const long value = std::strtol(argv[++i], &end, 10);
+            if (*end || value < 1 || value > 1000000) { std::fprintf(stderr, "Invalid smoke tick count\n"); return 2; }
+            smokeTicks = int(value);
         } else if (std::strcmp(argv[i], "--capture") == 0 && i + 1 < argc) { capturePath = argv[++i]; }
         else if (std::strcmp(argv[i], "--capture-win") == 0 && i + 1 < argc) { captureWinPath = argv[++i]; }
         else if (std::strcmp(argv[i], "--record") == 0 && i + 1 < argc) { recordPath = argv[++i]; }
@@ -3545,7 +3614,16 @@ int main(int argc, char** argv) {
             specialPetSmoke = std::atoi(argv[++i]);
             if (specialPetSmoke < 1 || specialPetSmoke > 3) { std::fprintf(stderr, "Invalid special pet family\n"); return 2; }
         }
-        else { std::fprintf(stderr, "Usage: hero-road [--smoke-frames N] [--capture output.bmp] [--record input.txt | --replay input.txt] [--character-sheet sheet.bmp] [--entry-ui dir] [--role-ui dir] [--hud-ui dir] [--skill-effects-dir dir] [--lights-dir dir] [--word-dir dir] [--items-dir dir] [--overboard-dir dir] [--pets-dir dir] [--pet-battle-dir dir] [--pet ID[:LEVEL[:EXP]]] [--smoke-pet] [--smoke-pet-battle] [--smoke-special-pet 1-3] [--smoke-exp N] [--unlock-map 1-13] [--font font.ttf] [--level level.yzlevel] [--background near.bmp] [--smoke-help 1-3 | --smoke-maker]\n"); return 2; }
+        // 联机调试入口:不开菜单直接进模式(仍需 entry-ui 资源;用于桌面自测)。
+        else if (std::strcmp(argv[i], "--lan-host") == 0 && i + 1 < argc) {
+            lanDebugMode = 1; lanDebugPort = std::uint16_t(std::atoi(argv[++i]));
+        }
+        else if (std::strcmp(argv[i], "--lan-client") == 0 && i + 2 < argc) {
+            lanDebugMode = 2;
+            lanDebugHost = argv[++i];
+            lanDebugPort = std::uint16_t(std::atoi(argv[++i]));
+        }
+        else { std::fprintf(stderr, "Usage: hero-road [--smoke-frames N] [--smoke-ticks N] [--capture output.bmp] [--record input.txt | --replay input.txt] [--character-sheet sheet.bmp] [--entry-ui dir] [--role-ui dir] [--hud-ui dir] [--skill-effects-dir dir] [--lights-dir dir] [--word-dir dir] [--items-dir dir] [--overboard-dir dir] [--pets-dir dir] [--pet-battle-dir dir] [--pet ID[:LEVEL[:EXP]]] [--smoke-pet] [--smoke-pet-battle] [--smoke-special-pet 1-3] [--smoke-exp N] [--unlock-map 1-13] [--font font.ttf] [--level level.yzlevel] [--background near.bmp] [--smoke-help 1-3 | --smoke-maker] [--lan-host PORT | --lan-client HOST PORT]\n"); return 2; }
     }
     if ((recordPath && replayPath) || (capturePath && !smokeFrames) || (backgroundPath && !levelPath) ||
         (background2Path && !level2Path) ||
@@ -3580,6 +3658,8 @@ int main(int argc, char** argv) {
     // rebuild the two implemented maps from its cleared flag.
     std::vector<int> unlockedMaps = playerSave.maps.empty() ? defaultMaps(playerSave.level1Cleared) : playerSave.maps;
     for (int id : debugUnlockMaps) { if (!hasMapId(unlockedMaps, id)) { unlockedMaps.push_back(id); } }
+    // LAN 客机房间列表为空时绘制用占位。
+    const std::vector<std::pair<NetAddress, LanAdvertiseInfo>> emptyLanRooms;
 
     host::log("开始加载资源包");
     // 资源包在 SDL 初始化之前打开：随后的所有贴图、音频、关卡和字体都先
@@ -3970,6 +4050,30 @@ int main(int argc, char** argv) {
     // 本地双人标志:从主菜单「双人游戏」- 新游戏 开启。开启后所有场景重新创建
     // 时都会带上 P2 主角。
     bool coopActive = false;
+    // 局域网联机(M3)。会话在进入关卡后绑定:场景重建 => 新会话抓初始快照。
+    // 主机本地决定关卡并把 START_GAME 发给客机;客机按 START_GAME 载入同一关卡
+    // 后绑定会话,两边从 tick 0 用同一份输入跑同一条确定性时间线。
+    UdpTransport lanTransport;
+    std::unique_ptr<LockstepSession> lanSession;
+    std::unique_ptr<LanHost> lanHost;
+    std::unique_ptr<LanClient> lanClient;
+    int lanMode = 0;              // 0 未联机,1 主机,2 客机
+    std::uint32_t lanLastDiscoverMs = 0;
+    std::string lanStatus;        // 局域网菜单页的状态提示
+    // 创建/加入房间时只有握手对象;真正开赛(主机进关卡/客机收到 START_GAME)
+    // 时才创建会话并绑定。
+    int lanPendingLevel = 0;      // 客机:START_GAME 指定的关卡;主机:待开赛关卡
+    LanProfile lanProfileSelf;    // 本端档案(名字/职业/外观),握手时发送
+    // 下列助手在 activateEntry/enterLevel 中调用,但它们的定义位置更靠后
+    // (需要用到 enterLevel 等闭包)。用 std::function 前向声明,定义在下面。
+    std::function<bool()> ensureLanTransport;
+    std::function<void()> lanStartHostLevelCb;   // 主机进关卡后发 START_GAME
+    std::function<void()> lanPollAndSync;        // 每帧处理 LAN 收发与推进
+    // 菜单动作(定义在 LAN 助手块,activateEntry 中调用)。
+    std::function<void()> lanMenuCreateRoom;
+    std::function<void()> lanMenuJoinRoom;
+    std::function<void()> lanMenuSelectRoom;
+    std::function<void()> lanStopAll;
     EntryOverlay entryOverlay = EntryOverlay::None;
     HelpBrowser helpBrowser;
     if ((smokeHelp || smokeMaker) && !entryAssets.overlaysReady) {
@@ -4014,9 +4118,19 @@ int main(int argc, char** argv) {
         if (entryMenu.page() == EntryPage::Single) { return entryMenu.hasSave() ? 2 : 1; }
         return entryMenu.page() == EntryPage::Two ? 2 : 0;
     };
-    const auto entryButtons = [&]() {
+    // 局域网页使用独立的文本布局(不是原版按钮贴图),因此这里返回一个安全的
+    // 空按钮集,避免用房间数量去索引原版的固定按钮数组。
+    const auto lanPageActive = [&]() {
+        return entryMenu.page() == EntryPage::LanMenu || entryMenu.page() == EntryPage::LanClient;
+    };
+    const auto entryButtons = [&]() -> const EntryButton* {
+        if (lanPageActive()) { return entryAssets.twoButtons.data(); }
         const int page = entryPageIndex();
         return page == 0 ? entryAssets.mainButtons.data() : page == 1 ? entryAssets.singleButtons.data() : entryAssets.twoButtons.data();
+    };
+    // 当前页实际可交互的按钮数量;局域网页为 0(用文本行命中区单独处理)。
+    const auto entryButtonCount = [&]() {
+        return lanPageActive() ? 0 : entryMenu.itemCount();
     };
     const auto notice = [&](const char* message) { entryNotice = message; entryNoticeFrames = 72; };
     // saveDealer.saveDate / tempDate: the save stores the career growth and
@@ -4153,7 +4267,8 @@ int main(int argc, char** argv) {
         const EntryPage pageBefore = entryMenu.page();
         const EntryCommand command = entryMenu.activate();
         audio.play(GameAudio::Select); clock.reset(); input.clear();
-        if (command == EntryCommand::OpenSingle || command == EntryCommand::OpenTwo || command == EntryCommand::Back) { return; }
+        if (command == EntryCommand::OpenSingle || command == EntryCommand::OpenTwo ||
+            command == EntryCommand::OpenLan || command == EntryCommand::Back) { return; }
         if (command == EntryCommand::NewGame && pageBefore == EntryPage::Single) { beginRoleSelection(); return; }
         if (command == EntryCommand::Continue && pageBefore == EntryPage::Single) { continueGame(); return; }
         // 双人游戏:新游戏直接用战士 P1(跳过选角),P2 由第二手柄/独立按键驱动。
@@ -4161,6 +4276,17 @@ int main(int argc, char** argv) {
         if (command == EntryCommand::NewGame && pageBefore == EntryPage::Two) {
             coopActive = true;
             beginRoleSelection();
+            return;
+        }
+        // 局域网模式选择:0 创建房间,1 加入房间(客户页由扫描结果填充)。
+        if (pageBefore == EntryPage::LanMenu) {
+            if (command == EntryCommand::LanHostRoom) { if (lanMenuCreateRoom) { lanMenuCreateRoom(); } }
+            else if (command == EntryCommand::LanClientFind) { if (lanMenuJoinRoom) { lanMenuJoinRoom(); } }
+            return;
+        }
+        // 客机:选中某个已发现房间后发起加入。
+        if (pageBefore == EntryPage::LanClient && command == EntryCommand::LanStart) {
+            if (lanMenuSelectRoom) { lanMenuSelectRoom(); }
             return;
         }
         if (command == EntryCommand::Settings) {
@@ -4173,7 +4299,7 @@ int main(int argc, char** argv) {
             else { entryOverlay = EntryOverlay::Maker; }
             return;
         }
-        notice(command == EntryCommand::NewGame || command == EntryCommand::Continue ? "TWO PLAYER IS NOT IMPLEMENTED" : "NOT AVAILABLE IN THIS BUILD");
+        notice("NOT AVAILABLE IN THIS BUILD");
     };
     // saveDealer.tempDate is shared by every fight scene in the original, so
     // entering a level keeps the live growth/equipment/bag. useSourceLevel
@@ -4253,6 +4379,8 @@ int main(int argc, char** argv) {
                 background = texture; SDL_SetTextureBlendMode(background, SDL_BLENDMODE_BLEND);
                 setFarBackground(farFile.empty() ? nullptr : farFile.c_str());
                 switchScene(next, campaign, true, nullptr);
+                // 联机主机:本地确定关卡后,通知客机同一关卡并绑定主机会话。
+                if (lanMode == 1 && lanStartHostLevelCb) { lanStartHostLevelCb(); }
                 previousCamera = 0; village.close(); input.clear(); clock.reset();
                 comboHits = 0; comboTimer = 0; comboAlpha = 0.0f; lastHitEvents = battle.hitEvents(); entered = true;
                 audio.music(levelMusicClip(levelId)); audio.play(GameAudio::Select);
@@ -4264,6 +4392,206 @@ int main(int argc, char** argv) {
         } else { std::fprintf(stderr, "Unable to enter level %d: %s\n", levelId, error.c_str()); }
         if (image) { SDL_FreeSurface(image); }
         return entered;
+    };
+    // ---------------------------------------------------------------------
+    // 局域网联机编排(M3)。设计要点:
+    //   1. 握手与开赛分离:创建房间/扫描加入只建立 LanHost/LanClient;
+    //   2. 主机进关卡 -> 发 START_GAME(关卡/种子/双方档案)-> 绑定新会话;
+    //   3. 客机收到 START_GAME -> 载入同一关卡 -> 绑定新会话;
+    //   4. 之后每帧 publishInput + poll + advance,输入/哈希/快照都由会话层负责。
+    const auto makeLanProfile = [&]() {
+        LanProfile profile;
+        profile.name = roleName;
+        profile.mage = role.mage();
+        profile.female = role.female();
+        profile.appearance = role.appearance();
+        return profile;
+    };
+    const auto lanResourceCrc = [&]() {
+        return ResourceStore::instance().packActive() ? ResourceStore::instance().pack().headerCrc() : 0u;
+    };
+    // 新建会话(关卡重建后)。会话构造时立即抓初始快照。
+    const auto rebindLanSession = [&](int localPlayer) {
+        NetConfig config;
+        config.localPlayer = localPlayer;
+        config.playerCount = 2;
+        config.inputDelayTicks = 2;
+        config.rollbackWindowTicks = 120;
+        config.maxSnapshotBytes = 512 * 1024;
+        GameHooks hooks;
+        hooks.tickFn = [&](const PlayerInputs& frames) {
+            if (battle.sourceScene()) { battle.sourceScene()->tickCoop(frames); }
+        };
+        hooks.stateHashFn = [&]() {
+            return battle.sourceScene() ? battle.sourceScene()->coopStateHash() : 0ull;
+        };
+        hooks.saveFn = [&]() {
+            std::vector<std::uint8_t> bytes;
+            if (battle.sourceScene()) { battle.sourceScene()->captureSnapshot(bytes); }
+            return bytes;
+        };
+        hooks.restoreFn = [&](const std::vector<std::uint8_t>& bytes) {
+            return battle.sourceScene() && battle.sourceScene()->applySnapshot(bytes);
+        };
+        lanSession = std::make_unique<LockstepSession>(config, hooks);
+        if (lanHost) { lanHost->setSession(*lanSession); }
+        if (lanClient) { lanClient->setSession(*lanSession); }
+        // 联机时双方都由会话喂双输入,场景必须是双人模式。
+        if (battle.sourceScene()) { battle.sourceScene()->setCoop(true); }
+    };
+    // 载入联机关卡并绑定会话。localPlayer:主机 0、客机 1。会话在场景就位后
+    // 创建,保证初始快照来自正确场景。
+    // 载入联机关卡并绑定会话。localPlayer:主机 0、客机 1。会话在场景就位后
+    // 创建,保证初始快照来自正确场景。联机强制双方使用同一职业(战士),否则
+    // 两端会构造出不同的 SourceScene 初始状态,哈希从第 0 tick 起就分歧。
+    const auto loadLanLevel = [&](int levelId, int localPlayer) {
+        std::string levelFile, nearFile, farFile;
+        std::string levelText;
+        battle.setMage(false);
+        role.setMage(false);
+        if (!levelAssetPaths(levelId, levelFile, nearFile, farFile)) {
+            std::fprintf(stderr, "LAN: level %d assets missing\n", levelId);
+            return false;
+        }
+        if (levelFile.empty() || !readTextResource(levelFile, levelText)) {
+            std::fprintf(stderr, "LAN: level %d text missing\n", levelId);
+            return false;
+        }
+        SourceLevel next; std::string error;
+        std::istringstream stream(levelText);
+        SDL_Surface* image = loadBmpResource(nearFile);
+        bool entered = false;
+        if (next.read(stream, error) && next.id() == levelId && image &&
+            image->w == next.pixelWidth() && image->h == next.pixelHeight()) {
+            SDL_Texture* texture = SDL_CreateTextureFromSurface(renderer, image);
+            if (texture) {
+                if (background) { SDL_DestroyTexture(background); }
+                background = texture; SDL_SetTextureBlendMode(background, SDL_BLENDMODE_BLEND);
+                setFarBackground(farFile.empty() ? nullptr : farFile.c_str());
+                // 联机开新的双人局:不继承单机存档,双方都用同一份战士初始状态。
+                switchScene(next, true, false, nullptr);
+                rebindLanSession(localPlayer);
+                previousCamera = 0; village.close(); village.releaseUp(); input.clear(); clock.reset();
+                comboHits = 0; comboTimer = 0; comboAlpha = 0.0f; lastHitEvents = battle.hitEvents();
+                audio.music(levelMusicClip(levelId)); entered = true;
+                std::printf("lan_level_loaded=%d slot=%d\n", levelId, localPlayer);
+            }
+        } else { std::fprintf(stderr, "LAN level load failed (%d): %s\n", levelId, error.c_str()); }
+        if (image) { SDL_FreeSurface(image); }
+        return entered;
+    };
+    // 主机:进入联机关卡并通知客机。
+    const auto lanStartHostLevel = [&](int levelId) {
+        if (lanMode != 1 || !lanHost) { return; }
+        if (!loadLanLevel(levelId, 0)) { return; }
+        lanHost->setLevel(levelId);
+        lanHost->sendStartGame(lanProfileSelf, levelId);
+        std::printf("lan_host_level=%d\n", levelId);
+    };
+    // 前向声明的回调在定义完成后绑定。
+    ensureLanTransport = [&]() {
+        if (lanTransport.isOpen()) { return true; }
+        std::string error;
+        if (!lanTransport.open(lanDebugPort, &error)) {
+            lanStatus = "network unavailable: " + error;
+            std::fprintf(stderr, "LAN transport open failed: %s\n", error.c_str());
+            notice("NETWORK UNAVAILABLE");
+            return false;
+        }
+        std::printf("lan_transport_open port=%u\n", unsigned(lanTransport.localAddress().port));
+        return true;
+    };
+    lanStartHostLevelCb = [&]() {
+        // 主机经 enterLevel 进入关卡后,该场景已由 switchScene 重建:在此重建
+        // 会话并重新下发 START_GAME,让客机载入同一关。换关时双方都从新关卡的
+        // tick 0 重新起步。
+        if (lanMode != 1 || !lanHost || !battle.sourceScene()) { return; }
+        const int level = battle.sourceScene()->level().id();
+        rebindLanSession(0);
+        lanHost->setLevel(level);
+        lanHost->sendStartGame(lanProfileSelf, level);
+    };
+    // 停止联机:关闭传输、丢弃会话。
+    const auto stopLan = [&]() {
+        lanHost.reset();
+        lanClient.reset();
+        lanSession.reset();
+        lanTransport.close();
+        lanMode = 0;
+        lanStatus.clear();
+        lanPendingLevel = 0;
+    };
+    lanStopAll = [&]() { stopLan(); };
+    // 菜单动作。
+    lanMenuCreateRoom = [&]() {
+        if (!ensureLanTransport()) { return; }
+        // 主机创建房间:载入第 1 关(campaign 双人场景),创建会话并立即把
+        // START_GAME 广播出去(此时可能还没有客机;LAN_HOST 会周期重发发现应答,
+        // 客机加入后主机在 poll 中根据 peer 状态发送 START_GAME,见 lanStartHostLevel
+        // 之外的重发逻辑)。
+        lanMode = 1;
+        lanProfileSelf = makeLanProfile();
+        coopActive = true;
+        lanHost = std::make_unique<LanHost>(lanTransport, lanProfileSelf, 1, lanResourceCrc());
+        lanHost->open(SDL_GetTicks());
+        lanStartHostLevel(1);
+        appScene = AppScene::Play;
+        lanStatus = "hosting room: waiting for client";
+        std::printf("lan_host_open port=%u\n", unsigned(lanTransport.localAddress().port));
+    };
+    lanMenuJoinRoom = [&]() {
+        if (!ensureLanTransport()) { return; }
+        // 客机进入"扫描并选择房间"页。加入前的关卡载入等收到 START_GAME 后再做。
+        if (lanMode != 2 || !lanClient) {
+            lanHost.reset();
+            lanSession.reset();
+            lanMode = 2;
+            lanProfileSelf = makeLanProfile();
+            lanClient = std::make_unique<LanClient>(lanTransport, lanProfileSelf, lanResourceCrc());
+            lanClient->open(SDL_GetTicks());
+        }
+        lanClient->clearRooms();
+        lanClient->discover(SDL_GetTicks());
+        lanLastDiscoverMs = SDL_GetTicks();
+        lanStatus = "scanning for rooms...";
+        entryMenu.open(EntryPage::LanClient);
+    };
+    lanMenuSelectRoom = [&]() {
+        const int room = entryMenu.lanSelectedRoom();
+        if (lanClient && room >= 0 && room < int(lanClient->rooms().size())) {
+            lanClient->join(lanClient->rooms()[std::size_t(room)].first, SDL_GetTicks());
+            lanStatus = "joining room...";
+            std::printf("lan_join_room=%d\n", room);
+        }
+    };
+    // 每帧 LAN 处理:握手轮询、收发输入、推进会话。客机收到 START_GAME 后
+    // 在此载入关卡并绑定会话。返回 true 表示会话已就绪(主循环用 LAN 仿真)。
+    lanPollAndSync = [&]() {
+        if (lanMode == 0) { return false; }
+        const std::uint32_t now = SDL_GetTicks();
+        if (lanMode == 1 && lanHost) {
+            lanHost->poll(now);
+        } else if (lanMode == 2 && lanClient) {
+            lanClient->poll(now);
+            // 客机开赛:START_GAME 到达后载入主机指定的关卡(仅一次)。
+            if (lanClient->started() && !lanSession) {
+                const int level = lanClient->handshake().start.levelId;
+                if (level > 0) {
+                    coopActive = true;
+                    appScene = AppScene::Play;
+                    loadLanLevel(level, 1);
+                }
+            }
+            // 客机菜单页刷新房间列表。
+            if (entryMenu.page() == EntryPage::LanClient) {
+                entryMenu.setLanRoomCount(int(lanClient->rooms().size()));
+                if (now - lanLastDiscoverMs >= 1000) {
+                    lanClient->discover(now);
+                    lanLastDiscoverMs = now;
+                }
+            }
+        }
+        return lanSession != nullptr;
     };
     const auto collectPlayableUnlockedMaps = [&]() {
         std::vector<int> list;
@@ -4414,6 +4742,38 @@ int main(int argc, char** argv) {
         bag.cursor = 0;
     }
     host::log("进入主循环，显示主菜单");
+    // 联机调试入口:--lan-host PORT / --lan-client HOST PORT。跳过菜单直接进入
+    // 第 1 关并建立会话(主机立即载入;客机由 START_GAME 驱动载入)。
+    if (lanDebugMode == 1) {
+        ensureLanTransport();
+        lanMode = 1;
+        lanProfileSelf = makeLanProfile();
+        coopActive = true;
+        lanHost = std::make_unique<LanHost>(lanTransport, lanProfileSelf, 1, lanResourceCrc());
+        lanHost->open(SDL_GetTicks());
+        lanStartHostLevel(1);
+        appScene = AppScene::Play;
+        std::printf("lan_debug_host level=1 port=%u\n", unsigned(lanTransport.localAddress().port));
+    } else if (lanDebugMode == 2) {
+        // 客机绑定临时端口(0),避免与主机固定端口冲突;lanDebugPort 是目标主机端口。
+        const std::uint16_t savedPort = lanDebugPort;
+        lanDebugPort = 0;
+        ensureLanTransport();
+        lanDebugPort = savedPort;
+        lanMode = 2;
+        lanProfileSelf = makeLanProfile();
+        lanClient = std::make_unique<LanClient>(lanTransport, lanProfileSelf, lanResourceCrc());
+        lanClient->open(SDL_GetTicks());
+        NetAddress target;
+        if (lanDebugHost && UdpTransport::parseIpv4(lanDebugHost, savedPort, target)) {
+            lanClient->join(target, SDL_GetTicks());
+            std::printf("lan_debug_client bind=%u join=%s:%u\n",
+                        unsigned(lanTransport.localAddress().port), lanDebugHost, unsigned(savedPort));
+        } else {
+            std::fprintf(stderr, "lan-client: invalid host %s\n", lanDebugHost ? lanDebugHost : "(null)");
+        }
+    }
+
 #ifndef __SWITCH__
     const auto padBoundAnywhere = [&keymap](int code) {
         for (int i = 0; i < InputMapping::kActionCount; ++i) {
@@ -4965,7 +5325,7 @@ int main(int argc, char** argv) {
         if (saveAccUi.open || keyMapUi.open || settingsUi.open || pause.paused() || gameOver.active) { return; }
         if ((appScene == AppScene::Entry) && entryOverlay == EntryOverlay::None) {
             const EntryButton* buttons = entryButtons();
-            for (int i = 0; i < entryMenu.itemCount(); ++i) {
+            for (int i = 0; i < entryButtonCount(); ++i) {
                 const SDL_Rect& hit = buttons[i].hit;
                 if (x >= hit.x && x < hit.x + hit.w && y >= hit.y && y < hit.y + hit.h) { entryMenu.setSelection(i); break; }
             }
@@ -5055,9 +5415,25 @@ int main(int argc, char** argv) {
             return;
         }
         if ((appScene == AppScene::Entry) && entryOverlay == EntryOverlay::None) {
+            if (lanPageActive()) {
+                // 局域网页的文本行命中区与 drawLanMenuPage 的布局一致。
+                int row = -1;
+                if (entryMenu.page() == EntryPage::LanMenu) {
+                    if (x >= 340 && x < 880 && y >= 246) { row = int((y - 252) / 40); if (row >= 0 && row < 3) { entryMenu.setSelection(row); entryPressed = true; entryPressedIndex = row; } }
+                } else {
+                    const int rooms = entryMenu.lanRoomCount();
+                    if (x >= 340 && x < 880 && y >= 246 && y < 252 + rooms * 32) {
+                        row = int((y - 252) / 32);
+                        if (row >= 0 && row < rooms) { entryMenu.setSelection(row); entryPressed = true; entryPressedIndex = row; }
+                    } else if (x >= 340 && x < 880 && y >= 252 + 6 * 32 + 8 && y < 252 + 6 * 32 + 40) {
+                        entryMenu.setSelection(rooms); entryPressed = true; entryPressedIndex = rooms;
+                    }
+                }
+                return;
+            }
             const EntryButton* buttons = entryButtons();
             entryPressed = false; entryPressedIndex = -1;
-            for (int i = 0; i < entryMenu.itemCount(); ++i) {
+            for (int i = 0; i < entryButtonCount(); ++i) {
                 const SDL_Rect& hit = buttons[i].hit;
                 if (x >= hit.x && x < hit.x + hit.w && y >= hit.y && y < hit.y + hit.h) {
                     entryMenu.setSelection(i); entryPressed = true; entryPressedIndex = i; break;
@@ -5137,7 +5513,7 @@ int main(int argc, char** argv) {
         if ((appScene == AppScene::Entry)) {
             const EntryButton* buttons = entryButtons();
             int hitIndex = -1;
-            for (int i = 0; i < entryMenu.itemCount(); ++i) {
+            for (int i = 0; i < entryButtonCount(); ++i) {
                 const SDL_Rect& hit = buttons[i].hit;
                 if (x >= hit.x && x < hit.x + hit.w && y >= hit.y && y < hit.y + hit.h) { hitIndex = i; break; }
             }
@@ -5152,6 +5528,9 @@ int main(int argc, char** argv) {
         const double elapsed = double(now - last) / frequency;
         last = now;
         bool timingReset = false;
+        // 局域网:每帧先处理握手/收发/同步(含客机 START_GAME 后载入关卡)。
+        // 单机/本地双人 lanMode==0,这一步直接返回。
+        if (lanPollAndSync) { lanPollAndSync(); }
         SDL_Event event;
         if (smokeEntry && (appScene == AppScene::Entry) && !(appScene == AppScene::RoleSelect) && (frameCount == 1 || frameCount == 3)) {
             SDL_Event simulated{}; simulated.type = SDL_KEYDOWN; simulated.key.keysym.scancode = SDL_SCANCODE_RETURN;
@@ -5508,10 +5887,10 @@ int main(int argc, char** argv) {
         }
         const Uint64 updateStart = SDL_GetPerformanceCounter();
         if (!pause.paused() && !keyMapUi.open && !settingsUi.open && !saveAccUi.open && !bag.open && running && !(appScene == AppScene::Entry) && !(appScene == AppScene::RoleSelect)) {
-            clock.addElapsed(smokeFrames ? 1.0 / kLogicHz : timingReset ? 0.0 : elapsed);
+            clock.addElapsed((smokeFrames || smokeTicks) ? 1.0 / kLogicHz : timingReset ? 0.0 : elapsed);
             while (clock.consumeTick()) {
                 InputFrame frame = input.consume(controller, keymap);
-                if (smokeFrames) {
+                if (smokeFrames || smokeTicks) {
                     const auto tick = battle.ticks();
                     frame = {tick % 160 > 100, tick % 160 < 80, tick % 60 == 0, tick % 12 == 0};
                     if (smokeSkill) { frame = {}; } // isolate the skill under test
@@ -5630,12 +6009,29 @@ int main(int argc, char** argv) {
                         if (petTip.frame >= tipBannerFrames(petTip)) { petTip.active = false; }
                         else { ++petTip.frame; }
                     }
-                    battle.tick(frame);
-                    // 双人模式:P2 在同一逻辑 tick 推进(战士轻量路径)。
-                    if (coopActive && battle.sourceScene() && !battle.sourceScene()->defeated()) {
+                    if (lanMode == 2 && !lanSession) {
+                        // 客机已发起加入但主机尚未 START_GAME:世界冻结,等待开赛,
+                        // 避免在错误的场景上推进仿真。
+                    } else if (lanSession && lanMode != 0 && battle.sourceScene()) {
+                        // 联机:本帧输入交给 LAN 编排层(打戳并广播),随后只由会话
+                        // 按双方输入到齐的 tick 推进仿真。两端跑同一条确定性时间线。
+                        if (lanMode == 1 && lanHost) {
+                            lanHost->publishInput(frame);
+                        } else if (lanMode == 2 && lanClient) {
+                            lanClient->publishInput(frame);
+                        }
+                        lanSession->advance(4);
+                        // 主机的每秒哈希校验/周期快照在 lanPollAndSync 内由 poll 处理;
+                        // 这里只把输入推出去。
+                    } else if (coopActive && battle.sourceScene()) {
+                        // 双人:两位玩家输入同时喂给场景。tickCoop 内部会先走 P1 的
+                        // 完整单人路径,因此这里不能再单独调 battle.tick(frame),否则
+                        // P1 每个逻辑 tick 会被推进两次。
                         InputFrame frame2 = inputCoop.consumeCoop(controller2, keymap);
                         PlayerInputs pair{{frame, frame2}};
                         battle.tickCoop(pair);
+                    } else {
+                        battle.tick(frame);
                     }
                     // checkNewSkill banners for --smoke-exp captures: grant
                     // after tick() (which clears events_) and before the event
@@ -5785,6 +6181,9 @@ int main(int argc, char** argv) {
                 drawHelpOverlay(renderer, entryAssets, helpBrowser, uiFont, gamepadMode);
             } else if (entryOverlay == EntryOverlay::Maker) {
                 drawMakerOverlay(renderer, entryAssets, uiFont, gamepadMode);
+            } else if (entryMenu.page() == EntryPage::LanMenu || entryMenu.page() == EntryPage::LanClient) {
+                const auto& rooms = lanClient ? lanClient->rooms() : emptyLanRooms;
+                drawLanMenuPage(renderer, entryAssets, 1, entryMenu, rooms, lanStatus.c_str(), uiFont, gamepadMode);
             } else {
                 const int pageIndex = entryPageIndex();
                 const char* footer = gamepadMode
@@ -5800,7 +6199,7 @@ int main(int argc, char** argv) {
                                                "UP DOWN ENTER TO CHOOSE   F1 SETTINGS   ESC TO EXIT")
                        : pageIndex == 1 ? trText(settings.language, "Enter 新开游戏  F1 设置  ESC 返回", "ENTER NEW GAME   F1 SETTINGS   ESC BACK")
                                         : trText(settings.language, "Enter 选择  F1 设置  ESC 返回", "ENTER TO CHOOSE   F1 SETTINGS   ESC BACK"));
-                drawEntryMenu(renderer, entryAssets, pageIndex, entryButtons(), entryMenu.itemCount(), entryMenu.selection(),
+                drawEntryMenu(renderer, entryAssets, pageIndex, entryButtons(), entryButtonCount(), entryMenu.selection(),
                               entryPressed, footer, entryNoticeFrames, entryNotice, uiFont, gamepadMode);
             }
         } else if ((appScene == AppScene::RoleSelect)) {
@@ -5844,11 +6243,23 @@ int main(int argc, char** argv) {
         if (entryNoticeFrames > 0) { --entryNoticeFrames; }
         if (samples.size() == 240) { report(samples); samples.clear(); }
         if (smokeFrames && frameCount >= smokeFrames) { running = false; }
+        // --smoke-ticks:两端跑够同样多的仿真 tick 再收尾,便于逐 tick 对比哈希。
+        if (smokeTicks && lanSession && int(lanSession->nextTick()) >= smokeTicks) { running = false; }
+        // 自动驾驶兜底:联机无头自测若因对端缺席而停滞,最多再跑 15 秒即收尾,
+        // 让 CI/脚本拿到当前 tick 与哈希,而不是无限挂起。
+        if (smokeTicks && !smokeFrames && frameCount >= 3600) { running = false; }
         if (!smokeFrames) { SDL_Delay(1); }
     }
     report(samples);
     std::printf("ticks=%u hash=%016llx frames=%d\n", battle.ticks(),
                 static_cast<unsigned long long>(battle.stateHash()), frameCount);
+    // 联机会话统计:确认全程没有需要纠偏/重同步的分歧。
+    if (lanSession) {
+        const SessionStats stats = lanSession->stats();
+        std::printf("lan_session tick=%u sim=%u compared=%u resynced=%u failed=%u\n",
+                    lanSession->nextTick(), stats.ticksSimulated, stats.hashesCompared,
+                    stats.hashMismatchesResynced, stats.resyncsFailed);
+    }
     std::printf("map_array_count=%zu map_level2=%d\n", unlockedMaps.size(), int(hasMapId(unlockedMaps, 2)));
     if (battle.sourceScene()) {
         std::printf("scene_items=%zu\n", battle.sourceScene()->items().size());

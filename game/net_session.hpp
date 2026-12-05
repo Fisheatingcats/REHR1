@@ -59,7 +59,20 @@ public:
 
     // 记录本端在当前显示 tick 上的输入:每次调用自动分配一个连续 tick,对应
     // 一帧渲染 = 一个逻辑 tick。仿真推进到缓冲输入允许的范围。
-    void setLocalInput(const InputFrame& frame) { setLocalInput(localCursor_, frame); }
+    //
+    // 多人会话里显示游标不能无限制地超前仿真:若本端因载入/长时间卡顿暂停
+    // 仿真,游标会一路狂奔,之后对端需要的旧 tick 早已滚出冗余窗口,双方永久
+    // 卡死。钳制一个宽松的上限(只是防止失控,不做流量整形——钳得太紧会让
+    // setLocalInput 反复写同一个 tick,把显示 tick 静默丢掉,反而拖低吞吐)。
+    // 单人会话(playerCount==1)没有对端,不钳制。
+    void setLocalInput(const InputFrame& frame) {
+        if (config_.playerCount > 1) {
+            constexpr std::uint32_t kMaxLeadTicks = 16;
+            const std::uint32_t limit = nextTick_ + kMaxLeadTicks;
+            if (localCursor_ > limit) { localCursor_ = limit; }
+        }
+        setLocalInput(localCursor_, frame);
+    }
 
     // 记录从收到的 INPUT_BUNDLE 中获得的两玩家输入。count 说明该发送方拥有
     // 多少个槽位;每个新 tick 的输入都会并入回滚窗口,因此丢失一个数据报可由
@@ -105,6 +118,24 @@ public:
     // 当游戏某个 tick 模拟后的哈希与主机上报的不符时调用;回滚到该 tick 重放。
     void onHashMismatch(std::uint32_t tick);
 
+    // 当前状态哈希(调用方提供的回调);未提供时返回 0。
+    std::uint64_t currentHash() const { return hooks_.stateHashFn ? hooks_.stateHashFn() : 0; }
+    // 查询某个 tick 的"进入前"状态哈希(与 HASH_CHECK 的约定一致:hashOf(T)
+    // 是运行 tick T 之前的状态哈希)。只保留最近 kHashHistoryTicks 个 tick。
+    bool hashAt(std::uint32_t tick, std::uint64_t& out) const {
+        for (const auto& entry : hashHistory_) {
+            if (entry.tick == tick) { out = entry.hash; return true; }
+        }
+        return false;
+    }
+    static constexpr std::size_t kHashHistoryTicks = 512;
+    // 捕获当前完整状态(供 STATE_SNAPSHOT 使用);无保存回调时返回 false。
+    bool captureState(std::vector<std::uint8_t>& out) const {
+        if (!hooks_.saveFn) { return false; }
+        out = hooks_.saveFn();
+        return true;
+    }
+
 private:
     struct TickInputs {
         std::array<InputFrame, kMaxPlayers> frames{};
@@ -117,6 +148,7 @@ private:
 
     bool readyToRun(std::uint32_t tick) const;
     void runTick(std::uint32_t tick);
+    void recordHash(std::uint32_t tick, std::uint64_t hash);
     void pushSnapshot(std::uint32_t tick, std::vector<std::uint8_t>&& state);
     const Snapshot* snapshotOf(std::uint32_t tick) const;
     void pruneSnapshots(std::uint32_t keepFromTick);
@@ -131,6 +163,10 @@ private:
     std::map<std::uint32_t, TickInputs> inputs_; // tick -> 累积输入
     std::vector<Snapshot> snapshots_;           // tick 进入前的状态,升序排列
     SessionStats stats_;
+    struct TickHash { std::uint32_t tick; std::uint64_t hash; };
+    // 最近若干 tick 的"进入前"哈希,供 HASH_CHECK 校验与回滚判断使用。
+    std::vector<TickHash> hashHistory_;
+    std::size_t hashHistoryHead_ = 0;           // 环形缓冲写入位置
 };
 
 } // namespace heroroad

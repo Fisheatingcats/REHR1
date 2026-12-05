@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 option(HERO_ROAD_BUILD_APP "Build the SDL2 desktop frontend" ON)
 
-add_library(hero_road_core game/battle.cpp game/level.cpp game/source_scene.cpp game/net_protocol.cpp game/net_session.cpp)
+add_library(hero_road_core game/battle.cpp game/level.cpp game/source_scene.cpp game/net_protocol.cpp game/net_session.cpp game/net_transport.cpp game/net_lan.cpp)
 target_include_directories(hero_road_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 # SDL2 is only available for the app target, so font.hpp is not part of the core library.
 if(MSVC)
@@ -30,9 +30,12 @@ if(HERO_ROAD_BUILD_APP)
     set(SDL2_NO_MWINDOWS TRUE)
     find_package(SDL2 2.0.18 CONFIG REQUIRED)
     add_executable(hero-road platform/sdl_main.cpp platform/font.cpp platform/resource_pack.cpp
-        platform/pc/host.cpp)
+        platform/net_udp.cpp platform/pc/host.cpp)
     target_link_libraries(hero-road PRIVATE hero_road_core SDL2::SDL2)
     target_compile_definitions(hero-road PRIVATE SDL_MAIN_HANDLED)
+    if(WIN32)
+        target_link_libraries(hero-road PRIVATE ws2_32)
+    endif()
     if(MINGW)
         # Avoid loading another application's older MinGW runtime from PATH.
         foreach(runtime libgcc_s_seh-1.dll libstdc++-6.dll libwinpthread-1.dll)

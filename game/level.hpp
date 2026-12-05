@@ -29,6 +29,15 @@ public:
     std::uint64_t identity() const { return identity_; }
     TerrainPoint move(TerrainPoint before, int targetX, int targetY) const;
     bool canClimb(int x, int y) const;
+    // 坡面格子的 footY 会在移动时被写入并在帧间保留,属于可影响后续 tick 的
+    // 状态;快照读写它以保证回滚逐字节一致。
+    const std::vector<int>& footState() const { return foot_; }
+    bool restoreFootState(const std::vector<int>& foot) {
+        if (foot.size() != cells_.size()) { return false; }
+        foot_ = foot;
+        return true;
+    }
+    const std::vector<int>& terrainCells() const { return cells_; }
 
 private:
     int checkX(int x, int y, int targetX, int targetY, TerrainSite site) const;

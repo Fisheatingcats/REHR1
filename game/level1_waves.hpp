@@ -153,6 +153,30 @@ public:
     int activeIndex() const { return active_; }
     int spawnedInActive() const { return pending_; }
 
+    // 快照:恢复波次内部游标(含特殊敌人队列消耗进度),让回滚后出怪顺序一致。
+    struct WaveState {
+        int specialNext = 0;
+        int next = 0, active = -1, pending = 0, left = 0, right = 0;
+        std::array<int, kMaxWaveTypes> activeTypes{};
+        int activeCount = 0;
+        bool locked = false;
+    };
+    WaveState waveState() const {
+        return WaveState{specialNext_, next_, active_, pending_, left_, right_,
+                         activeTypes_, activeCount_, locked_};
+    }
+    bool restoreWaveState(const WaveState& state) {
+        if (state.activeCount < 0 || state.activeCount > kMaxWaveTypes) { return false; }
+        if (state.next < 0 || state.next > set_.count || state.active >= set_.count ||
+            state.specialNext < 0 || state.specialNext > specials_.count ||
+            state.pending < 0 || state.pending > state.activeCount) { return false; }
+        specialNext_ = state.specialNext;
+        next_ = state.next; active_ = state.active; pending_ = state.pending;
+        left_ = state.left; right_ = state.right; locked_ = state.locked;
+        activeTypes_ = state.activeTypes; activeCount_ = state.activeCount;
+        return true;
+    }
+
 private:
     LevelWaveSet set_;
     LevelSpecialSet specials_;
