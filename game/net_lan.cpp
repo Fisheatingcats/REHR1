@@ -235,15 +235,20 @@ void LanSnapshotAssembler::reset() { pending_.clear(); }
 
 LanHost::LanHost(INetTransport& transport, LockstepSession& session, LanProfile profile,
                  int levelId, std::uint32_t resourceCrc, std::uint32_t seed)
-    : transport_(transport), session_(&session), profile_(std::move(profile)),
+    : transport_(&transport), session_(&session), profile_(std::move(profile)),
       levelId_(levelId), resourceCrc_(resourceCrc), seed_(seed) {}
 
 LanHost::LanHost(INetTransport& transport, LanProfile profile, int levelId,
                  std::uint32_t resourceCrc, std::uint32_t seed)
-    : transport_(transport), profile_(std::move(profile)),
+    : transport_(&transport), profile_(std::move(profile)),
       levelId_(levelId), resourceCrc_(resourceCrc), seed_(seed) {}
 
 void LanHost::setSession(LockstepSession& session) { session_ = &session; }
+
+void LanHost::setTransport(INetTransport& transport) {
+    // 互联网模式在打洞完成后把传输从 UdpTransport 换成 RelayTransport。
+    transport_ = &transport;
+}
 
 void LanHost::resetHandshake() {
     // 关卡切换后:旧的 sessionToken 与客机槽位全部作废,客机需重新加入。
@@ -269,14 +274,14 @@ void LanHost::sendTo(const NetAddress& to, HrmpMessage type, const std::vector<s
     packet.header.seq = seq_++;
     packet.header.sessionToken = handshake_.sessionToken;
     packet.payload = payload;
-    transport_.send(to, encodeHrmpPacket(packet));
+    transport_->send(to, encodeHrmpPacket(packet));
 }
 
 void LanHost::poll(std::uint32_t nowMs) {
     if (!opened_) { open(nowMs); }
     nowMs_ = nowMs;
     NetDatagram datagram;
-    while (transport_.receive(datagram)) { handleDatagram(datagram, nowMs); }
+    while (transport_->receive(datagram)) { handleDatagram(datagram, nowMs); }
     if (!started_) { return; }
     const std::uint32_t tick = session_ ? session_->nextTick() : 0;
     // 开赛握手包可能丢失:客机没有回应输入之前,每 500ms 重发一次 START_GAME
@@ -318,7 +323,7 @@ void LanHost::handleDatagram(const NetDatagram& datagram, std::uint32_t nowMs) {
             if (peerJoined_) { return; }
             LanAdvertiseInfo info;
             info.hostName = profile_.name;
-            info.port = transport_.localAddress().port;
+            info.port = transport_->localAddress().port;
             info.levelId = std::uint16_t(levelId_);
             info.playerCount = peerJoined_ ? 2 : 1;
             info.resourceCrc = resourceCrc_;
@@ -327,7 +332,7 @@ void LanHost::handleDatagram(const NetDatagram& datagram, std::uint32_t nowMs) {
             reply.header.type = HrmpMessage::LanAdvertise;
             reply.header.seq = seq_++;
             reply.payload = encodeLanAdvertise(info);
-            transport_.send(datagram.from, encodeHrmpPacket(reply));
+            transport_->send(datagram.from, encodeHrmpPacket(reply));
             break;
         }
         case HrmpMessage::JoinRequest:
@@ -410,6 +415,7 @@ void LanHost::sendStartGame(const LanProfile& hostProfile, int levelId, std::uin
 }
 
 void LanHost::publishInput(const InputFrame& frame) {
+    ++publishCount_;
     session_->setLocalInput(frame);
     if (started_ && handshake_.complete) { broadcastBundle(); }
 }
@@ -417,6 +423,7 @@ void LanHost::publishInput(const InputFrame& frame) {
 void LanHost::broadcastBundle() {
     const InputBundle bundle = session_->buildInputBundle();
     sendTo(handshake_.peer, HrmpMessage::InputBundle, encodeInputBundle(bundle));
+    ++bundlesSent_;
 }
 
 int LanHost::advance(int maxTicks) { return session_ ? session_->advance(maxTicks) : 0; }
@@ -429,6 +436,16 @@ void LanHost::sendSnapshotNow() {
     sendLanSnapshot(tick, snapshot, [this](const std::vector<std::uint8_t>& bytes) {
         sendTo(handshake_.peer, HrmpMessage::StateSnapshot, bytes, kHrmpFlagReliable);
     });
+    // 紧随快照补发"快照 tick 之后"本机尚未被对端确认收到的输入历史。
+    // 常规 INPUT_BUNDLE 只带最近 4 个 tick;客机若刚采纳快照或晚加入,更早的
+    // 输入永远等不到,双方会互相卡死在同一个 tick 上。本机显示游标被钳制在
+    // nextTick+16 以内,因此这段历史最多十几 tick、至多几包。
+    const std::uint32_t cursor = session_ ? session_->localCursor() : 0;
+    if (cursor > tick) {
+        for (const InputBundle& bundle : session_->buildLocalInputHistory(tick, cursor - 1)) {
+            sendTo(handshake_.peer, HrmpMessage::InputBundle, encodeInputBundle(bundle));
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -436,17 +453,48 @@ void LanHost::sendSnapshotNow() {
 
 LanClient::LanClient(INetTransport& transport, LockstepSession& session, LanProfile profile,
                      std::uint32_t resourceCrc)
-    : transport_(transport), session_(&session), profile_(std::move(profile)),
+    : transport_(&transport), session_(&session), profile_(std::move(profile)),
       resourceCrc_(resourceCrc) {}
 
 LanClient::LanClient(INetTransport& transport, LanProfile profile, std::uint32_t resourceCrc)
-    : transport_(transport), profile_(std::move(profile)), resourceCrc_(resourceCrc) {}
+    : transport_(&transport), profile_(std::move(profile)), resourceCrc_(resourceCrc) {}
+
+void LanClient::setTransport(INetTransport& transport) { transport_ = &transport; }
 
 void LanClient::setSession(LockstepSession& session) {
     session_ = &session;
     snapshots_.reset();
     pendingChecks_.clear();
     needsResync_ = false;
+    // 客机在会话就位前收到的输入/快照(开局第一批包)此刻补交给会话,否则
+    // 主机早期的输入会永久缺失,双方从 tick 0 起互相等死。
+    flushBeforeSession();
+}
+
+void LanClient::bufferBeforeSession(const InputBundle& bundle) {
+    preSessionBundles_.push_back(bundle);
+}
+
+void LanClient::bufferBeforeSession(std::uint32_t tick, const std::vector<std::uint8_t>& snapshot) {
+    preSessionSnapshots_.emplace_back(tick, snapshot);
+}
+
+void LanClient::flushBeforeSession() {
+    if (!session_) {
+        preSessionBundles_.clear();
+        preSessionSnapshots_.clear();
+        return;
+    }
+    // 先采纳最新的一份快照(开局快照通常就在其中),再补上对端输入历史。
+    if (!preSessionSnapshots_.empty()) {
+        const auto& latest = preSessionSnapshots_.back();
+        if (session_->nextTick() == 0 || latest.first > session_->nextTick()) {
+            session_->adoptRemoteSnapshot(latest.first, latest.second);
+        }
+    }
+    for (const InputBundle& bundle : preSessionBundles_) { session_->receiveInputBundle(bundle); }
+    preSessionBundles_.clear();
+    preSessionSnapshots_.clear();
 }
 
 void LanClient::open(std::uint32_t nowMs) {
@@ -463,7 +511,7 @@ void LanClient::sendTo(HrmpMessage type, const std::vector<std::uint8_t>& payloa
     packet.header.seq = seq_++;
     packet.header.sessionToken = handshake_.sessionToken;
     packet.payload = payload;
-    transport_.send(handshake_.peer, encodeHrmpPacket(packet));
+    transport_->send(handshake_.peer, encodeHrmpPacket(packet));
 }
 
 void LanClient::discover(std::uint32_t nowMs) {
@@ -472,7 +520,7 @@ void LanClient::discover(std::uint32_t nowMs) {
     HrmpPacket packet;
     packet.header.type = HrmpMessage::LanDiscover;
     packet.header.seq = seq_++;
-    transport_.sendBroadcast(24024, encodeHrmpPacket(packet));
+    transport_->sendBroadcast(24024, encodeHrmpPacket(packet));
 }
 
 void LanClient::join(const NetAddress& host, std::uint32_t nowMs) {
@@ -491,14 +539,14 @@ void LanClient::resendJoin(std::uint32_t nowMs) {
     packet.header.flags = kHrmpFlagReliable;
     packet.header.seq = seq_++;
     packet.payload = encodeLanJoin(info);
-    transport_.send(joinTarget_, encodeHrmpPacket(packet));
+    transport_->send(joinTarget_, encodeHrmpPacket(packet));
 }
 
 void LanClient::poll(std::uint32_t nowMs) {
     if (!opened_) { open(nowMs); }
     nowMs_ = nowMs;
     NetDatagram datagram;
-    while (transport_.receive(datagram)) { handleDatagram(datagram, nowMs); }
+    while (transport_->receive(datagram)) { handleDatagram(datagram, nowMs); }
     // 未收到回包时每 500ms 重发 JOIN_REQ(可靠语义的简单实现)。
     if (!handshake_.complete && joinTarget_.port != 0 && nowMs - lastJoinMs_ >= 500) { resendJoin(nowMs); }
 }
@@ -537,7 +585,10 @@ void LanClient::handleDatagram(const NetDatagram& datagram, std::uint32_t nowMs)
         case HrmpMessage::InputBundle: {
             if (!started_) { return; }
             InputBundle bundle;
-            if (session_ && decodeInputBundle(packet.payload, bundle)) { session_->receiveInputBundle(bundle); }
+            if (!decodeInputBundle(packet.payload, bundle)) { return; }
+            ++bundlesReceived_;
+            if (session_) { session_->receiveInputBundle(bundle); }
+            else { bufferBeforeSession(bundle); }
             break;
         }
         case HrmpMessage::HashCheck: {
@@ -558,7 +609,7 @@ void LanClient::handleDatagram(const NetDatagram& datagram, std::uint32_t nowMs)
             if (!decodeLanSnapshotChunk(packet.payload, chunk)) { return; }
             std::vector<std::uint8_t> snapshot;
             if (!snapshots_.receive(chunk, snapshot)) { return; }
-            if (!session_) { return; }
+            if (!session_) { bufferBeforeSession(chunk.tick, snapshot); return; }
             // 只有"确实落后"或"需要纠偏"时才采纳权威快照:
             //   1) needsResync_:本地哈希校验失败;
             //   2) 快照 tick 领先本机仿真:客机晚加入时从主机进度直接起跳;
@@ -568,7 +619,10 @@ void LanClient::handleDatagram(const NetDatagram& datagram, std::uint32_t nowMs)
             const bool behind = chunk.tick > next;
             const bool unstarted = next == 0;
             if (!needsResync_ && !behind && !unstarted) { return; }
-            if (session_->adoptRemoteSnapshot(chunk.tick, snapshot)) { needsResync_ = false; }
+            if (session_->adoptRemoteSnapshot(chunk.tick, snapshot)) {
+                needsResync_ = false;
+                ++snapshotsAdopted_;
+            }
             break;
         }
         case HrmpMessage::Leave:

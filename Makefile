@@ -26,7 +26,7 @@ export OUTPUT := $(CURDIR)/$(TARGET)
 export VPATH := $(CURDIR)/game $(CURDIR)/platform $(CURDIR)/platform/switch
 export INCLUDE := -I$(CURDIR) -I$(LIBNX)/include -I$(PORTLIBS)/include
 export LIBPATHS := -L$(PORTLIBS)/lib -L$(LIBNX)/lib
-export OFILES := battle.o level.o source_scene.o net_protocol.o net_session.o net_transport.o net_lan.o sdl_main.o net_udp.o font.o resource_pack.o host.o
+export OFILES := battle.o level.o source_scene.o net_protocol.o net_session.o net_transport.o net_lan.o net_rooms.o net_relay.o net_relay_server.o sdl_main.o net_udp.o font.o resource_pack.o host.o
 export LD := $(CXX)
 export ROMFS := $(abspath $(ROMFS))
 export NROFLAGS := --icon=$(TOPDIR)/packaging/icon.jpg --nacp=$(OUTPUT).nacp --romfsdir=$(ROMFS)

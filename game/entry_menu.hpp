@@ -1,11 +1,14 @@
 #pragma once
 
+#include <string>
+
 namespace heroroad {
 
 // LanMenu/LanClient are the port's additions for the LAN (M3) submenu: the
 // original Flash build had no networking. LanMenu is the mode picker
 // (create / join / back), LanClient lists discovered rooms plus a rescan row.
-enum class EntryPage { Main, Single, Two, LanMenu, LanClient };
+// NetMenu/NetClient 是互联网(M4)分支:创建房间显示房间码、加入房间需要输入房间码。
+enum class EntryPage { Main, Single, Two, LanMenu, LanClient, NetMenu, NetClient };
 
 enum class EntryCommand {
     None,
@@ -22,7 +25,13 @@ enum class EntryCommand {
     OpenLan,
     LanHostRoom,
     LanClientFind,
-    LanStart
+    LanStart,
+    // 互联网联机(M4):OpenNet 打开互联网模式页;NetHostRoom 向信令服务器登记房间;
+    // NetJoinRoom 输入房间码并解析;NetConnect 用已解析/已输入的房间码加入。
+    OpenNet,
+    NetHostRoom,
+    NetJoinRoom,
+    NetConnect
 };
 
 // Pure menu state; SDL input and rendering stay in platform/sdl_main.cpp.
@@ -31,10 +40,13 @@ public:
     static constexpr int kMainItems = 5;
     static constexpr int kSingleItems = 2;
     static constexpr int kSingleItemsWithSave = 3;
-    static constexpr int kTwoItems = 3;
+    // 双人页:本地双人 / 局域网 / 互联网 / 返回。
+    static constexpr int kTwoItems = 4;
     // 局域网模式选择页:创建房间 / 加入房间 / 返回。
     static constexpr int kLanMenuItems = 3;
     static constexpr int kLanMaxRooms = 8;
+    // 互联网模式页:创建房间 / 输入房间码加入 / 返回。
+    static constexpr int kNetMenuItems = 3;
 
     EntryPage page() const { return page_; }
     int selection() const { return selection_; }
@@ -43,6 +55,8 @@ public:
         if (page_ == EntryPage::Single) { return hasSave_ ? kSingleItemsWithSave : kSingleItems; }
         if (page_ == EntryPage::Two) { return kTwoItems; }
         if (page_ == EntryPage::LanMenu) { return kLanMenuItems; }
+        if (page_ == EntryPage::NetMenu) { return kNetMenuItems; }
+        if (page_ == EntryPage::NetClient) { return 2; } // 房间码输入 + 返回
         // 客机页:发现到的房间行 + 返回一行。
         return lanRoomCount_ + 1;
     }
@@ -90,6 +104,7 @@ public:
         if (page_ == EntryPage::Two) {
             if (selection_ == 0) { return EntryCommand::NewGame; }   // 本地双人同屏
             if (selection_ == 1) { open(EntryPage::LanMenu); return EntryCommand::OpenLan; }
+            if (selection_ == 2) { open(EntryPage::NetMenu); return EntryCommand::OpenNet; }
             open(EntryPage::Main);
             return EntryCommand::Back;
         }
@@ -98,7 +113,19 @@ public:
             // 当前页,便于创建失败时直接重试。
             if (selection_ == 0) { return EntryCommand::LanHostRoom; }
             if (selection_ == 1) { open(EntryPage::LanClient); return EntryCommand::LanClientFind; }
-            open(EntryPage::Main);
+            open(EntryPage::Two);
+            return EntryCommand::Back;
+        }
+        if (page_ == EntryPage::NetMenu) {
+            if (selection_ == 0) { return EntryCommand::NetHostRoom; }
+            if (selection_ == 1) { open(EntryPage::NetClient); return EntryCommand::NetJoinRoom; }
+            open(EntryPage::Two);
+            return EntryCommand::Back;
+        }
+        if (page_ == EntryPage::NetClient) {
+            // 第 0 行:输入房间码并连接;第 1 行:返回。
+            if (selection_ == 0) { return EntryCommand::NetConnect; }
+            open(EntryPage::NetMenu);
             return EntryCommand::Back;
         }
         // 客机页:房间行 -> 加入;最后一行 -> 返回。
@@ -109,8 +136,10 @@ public:
 
     bool back() {
         if (page_ == EntryPage::Main) { return false; }
-        // 客机/主机页返回上一层局域网模式选择,其余直接回主菜单。
+        // 客机/主机页返回上一层模式选择,其余直接回主菜单。
         if (page_ == EntryPage::LanClient) { open(EntryPage::LanMenu); return true; }
+        if (page_ == EntryPage::NetClient) { open(EntryPage::NetMenu); return true; }
+        if (page_ == EntryPage::LanMenu || page_ == EntryPage::NetMenu) { open(EntryPage::Two); return true; }
         open(EntryPage::Main);
         return true;
     }
@@ -122,15 +151,22 @@ public:
             case EntryPage::Two: return "two";
             case EntryPage::LanMenu: return "lanmenu";
             case EntryPage::LanClient: return "lanclient";
+            case EntryPage::NetMenu: return "netmenu";
+            case EntryPage::NetClient: return "netclient";
         }
         return "main";
     }
+
+    // 互联网房间码(由应用层填入,菜单只负责显示与行选择)。
+    void setRoomCode(const std::string& code) { roomCode_ = code; }
+    const std::string& roomCode() const { return roomCode_; }
 
 private:
     EntryPage page_ = EntryPage::Main;
     int selection_ = 0;
     bool hasSave_ = false;
     int lanRoomCount_ = 0;
+    std::string roomCode_;
 };
 
 // Main.helpMc is a three-frame clip. Main.helpPrev/helpNext wrap around the

@@ -212,4 +212,33 @@ InputBundle LockstepSession::buildInputBundle() const {
     return bundle;
 }
 
+std::vector<InputBundle> LockstepSession::buildLocalInputHistory(std::uint32_t firstTick,
+                                                                 std::uint32_t lastTick) const {
+    std::vector<InputBundle> out;
+    if (lastTick < firstTick) { return out; }
+    // 按冗余窗口分组,每组一包;组内仍按"新在前"排列,与常规 bundle 语义一致。
+    for (std::uint32_t base = firstTick; base <= lastTick;
+         base += std::uint32_t(kInputBundleRedundancy)) {
+        if (base < firstTick) { break; } // 溢出保护:base 回绕后结束
+        const std::uint32_t top =
+            std::min(lastTick, base + std::uint32_t(kInputBundleRedundancy - 1));
+        InputBundle bundle;
+        std::uint8_t stored = 0;
+        for (std::uint32_t t = top;; --t) {
+            const auto it = inputs_.find(t);
+            if (it != inputs_.end() && it->second.have[std::size_t(config_.localPlayer)]) {
+                InputSample& sample = bundle.samples[std::size_t(stored)];
+                sample.tick = t;
+                sample.count = std::uint8_t(config_.playerCount);
+                sample.frames = it->second.frames;
+                ++stored;
+            }
+            if (t == base) { break; }
+        }
+        bundle.sampleCount = stored;
+        if (stored > 0) { out.push_back(bundle); }
+    }
+    return out;
+}
+
 } // namespace heroroad

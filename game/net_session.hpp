@@ -109,6 +109,16 @@ public:
     // kInputBundleRedundancy 个丢失数据报。
     InputBundle buildInputBundle() const;
 
+    // 本机显示游标:下一个要打戳输入的 tick。已打戳的最大 tick 是它减一。
+    std::uint32_t localCursor() const { return localCursor_; }
+
+    // 构造覆盖 [firstTick, lastTick] 区间内本机槽位输入的 bundle 序列(每包最多
+    // kInputBundleRedundancy 个采样)。常规 INPUT_BUNDLE 只带最近几个 tick,
+    // 对端若晚起步(或刚采纳权威快照),更早的输入会永远等不到而互相卡死,
+    // 因此发快照时要一并补发这段历史。
+    std::vector<InputBundle> buildLocalInputHistory(std::uint32_t firstTick,
+                                                    std::uint32_t lastTick) const;
+
     SessionStats stats() const { return stats_; }
     void notePingRtt(int rttMs) {
         stats_.smoothedRttMs = stats_.smoothedRttMs == 0 ? rttMs

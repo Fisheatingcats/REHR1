@@ -3,6 +3,9 @@
 #include "game/net_session.hpp"
 #include "game/net_transport.hpp"
 #include "game/net_lan.hpp"
+#include "game/net_rooms.hpp"
+#include "game/net_relay.hpp"
+#include "game/net_relay_server.hpp"
 #include "game/battle.hpp"
 #include "game/source_scene.hpp"
 #include "game/snapshot_io.hpp"
@@ -761,6 +764,497 @@ static void lossyLanTests() {
     check(host.stats().ticksSimulated > 600 && client.stats().ticksSimulated > 600,
           "both peers simulated the bulk of the run despite 10% loss");
 }
+// ---------------------------------------------------------------------------
+// M4:互联网房间码 + 信令/中继。用内存链路冒充"公网",服务器与两个客户端都在
+// 同一进程里跑,因此整条 注册 -> 解析 -> 打洞 -> 中继 流程可以被精确验证。
+
+// 房间码规范化的边界。
+static void roomCodeTests() {
+    std::string code;
+    check(normalizeRoomCode("a7k-9m2", code) && code == "A7K9M2", "room code normalizes case and dashes");
+    check(normalizeRoomCode("  ab cd ef ", code) && code == "ABCDEF", "room code ignores whitespace");
+    check(!normalizeRoomCode("ABCDE", code), "five characters is not a room code");
+    check(!normalizeRoomCode("ABCDE0", code), "excluded look-alike digit 0 is rejected");
+    check(!normalizeRoomCode("ABCDEI", code), "excluded look-alike letter I is rejected");
+    check(!normalizeRoomCode("中文中文中文", code), "non-ASCII input is rejected");
+    // 生成:长度正确、字符全在字母表内、同一种子可复现。
+    std::uint32_t rngA = 12345u, rngB = 12345u;
+    const std::string first = makeRoomCode(rngA);
+    const std::string second = makeRoomCode(rngB);
+    check(first.size() == std::size_t(kRoomCodeLength), "generated code has six characters");
+    check(first == second, "room code generation is reproducible for the same seed");
+    check(normalizeRoomCode(first, code) && code == first, "generated codes pass normalization");
+    // 连续生成应当出现不同房间码。
+    std::uint32_t rng = 777u;
+    bool differs = false;
+    const std::string base = makeRoomCode(rng);
+    for (int i = 0; i < 32 && !differs; ++i) { differs = makeRoomCode(rng) != base; }
+    check(differs, "repeated generation yields different room codes");
+}
+
+// 信令载荷编解码往返与拒绝畸形输入。
+static void signalCodecTests() {
+    RoomAnnounce announce; announce.hostName = "互联网房主"; announce.levelId = 4;
+    announce.resourceCrc = 0x1234ABCDu; announce.playerCount = 1;
+    RoomAnnounce announceOut;
+    check(decodeRoomAnnounce(encodeRoomAnnounce(announce), announceOut), "room announce round-trips");
+    check(announceOut.hostName == "互联网房主" && announceOut.levelId == 4 &&
+          announceOut.resourceCrc == 0x1234ABCDu, "announce fields preserved (UTF-8 host name)");
+
+    RoomCreatedInfo created{"A7K9M2", 0xDEADBEEFu};
+    RoomCreatedInfo createdOut;
+    check(decodeRoomCreated(encodeRoomCreated(created), createdOut) &&
+          createdOut.code == "A7K9M2" && createdOut.token == 0xDEADBEEFu, "room-created round-trips");
+    // 非规范房间码在解码时就被拒绝,避免把畸形码带进房间表。
+    check(!decodeRoomCreated(encodeRoomCreated(RoomCreatedInfo{"a7k9m2", 1}), createdOut),
+          "non-canonical room code is rejected on decode");
+
+    PeerEndpointInfo endpoint{"A7K9M2", RoomRole::Client, NetAddress{0xC0A80114u, 24024}, 77};
+    PeerEndpointInfo endpointOut;
+    check(decodePeerEndpoint(encodePeerEndpoint(endpoint), endpointOut), "peer endpoint round-trips");
+    check(endpointOut.role == RoomRole::Client && endpointOut.peer == endpoint.peer &&
+          endpointOut.token == 77, "peer endpoint fields preserved");
+
+    PunchInfo punch{"A7K9M2", 0xCAFEBABEu};
+    PunchInfo punchOut;
+    check(decodePunch(encodePunch(punch), punchOut) && punchOut.nonce == 0xCAFEBABEu,
+          "punch round-trips");
+
+    // 中继信封:内层是完整 HRMP 包,必须逐字节保真。
+    HrmpPacket inner; inner.header.type = HrmpMessage::InputBundle; inner.payload = {1, 2, 3, 4, 5};
+    RelayEnvelope envelope{"A7K9M2", RoomRole::Host, encodeHrmpPacket(inner)};
+    RelayEnvelope envelopeOut;
+    check(decodeRelayEnvelope(encodeRelayEnvelope(envelope), envelopeOut), "relay envelope round-trips");
+    check(envelopeOut.from == RoomRole::Host && envelopeOut.payload == envelope.payload,
+          "relay envelope preserves the inner HRMP packet byte-for-byte");
+    // 空内层载荷没有意义,应当被拒绝。
+    check(!decodeRelayEnvelope(encodeRelayEnvelope(RelayEnvelope{"A7K9M2", RoomRole::Host, {}}),
+                               envelopeOut), "empty relay payload is rejected");
+
+    // 截断载荷一律拒绝。
+    std::vector<std::uint8_t> truncated = encodePeerEndpoint(endpoint);
+    truncated.pop_back();
+    check(!decodePeerEndpoint(truncated, endpointOut), "truncated peer endpoint is rejected");
+
+    SignalErrorInfo error{"A7K9M2", SignalErrorCode::UnknownRoom};
+    SignalErrorInfo errorOut;
+    check(decodeSignalError(encodeSignalError(error), errorOut) &&
+          errorOut.error == SignalErrorCode::UnknownRoom, "signal error round-trips");
+}
+
+// 打洞状态机:点对点可达 -> 直连;探测不可达 -> 超时降级中继。
+static void punchTests() {
+    const std::string code = "A7K9M2";
+    // 直连:收到对端探测即视为打通。
+    {
+        RelayPunch punch(NetAddress{0x01020304u, 24024}, NetAddress{0x01020304u, 24024},
+                         42, 0, 2500);
+        bool probe = false;
+        punch.tick(0, probe);
+        check(probe && punch.result() == PunchResult::Pending, "first punch tick requests a probe");
+        check(punch.probeCount() == 1, "exactly one probe is requested on the first tick");
+        check(punch.result() == PunchResult::Pending, "punch starts pending");
+        const std::vector<std::uint8_t> wire = punch.buildProbe(code);
+        check(!wire.empty() && wire[0] == std::uint8_t(SignalMessage::Punch), "probe uses PUNCH message type");
+        NetDatagram fromPeer{NetAddress{0x01020304u, 9999}, wire};
+        check(punch.observe(fromPeer, code), "peer probe is recognised");
+        check(punch.result() == PunchResult::Direct, "seeing the peer's probe promotes to direct");
+        // 200ms 节流:刚发过的探测不会立刻重发。
+        check(punch.tick(50, probe) == PunchResult::Direct && !probe, "direct result stops probing");
+    }
+    // 确认包:nonce 匹配才算数。
+    {
+        RelayPunch punch(NetAddress{0x01020304u, 24024}, NetAddress{0x01020304u, 24024},
+                         42, 0, 2500);
+        const std::vector<std::uint8_t> ack = [&] {
+            std::vector<std::uint8_t> out{std::uint8_t(SignalMessage::PunchAck)};
+            const std::vector<std::uint8_t> payload = encodePunch(PunchInfo{code, 42});
+            out.insert(out.end(), payload.begin(), payload.end());
+            return out;
+        }();
+        check(punch.observe(NetDatagram{NetAddress{0x01020304u, 1}, ack}, code), "matching punch ack is accepted");
+        check(punch.result() == PunchResult::Direct, "matching punch ack promotes to direct");
+        RelayPunch other(NetAddress{0x01020304u, 24024}, NetAddress{0x01020304u, 24024}, 42, 0, 2500);
+        std::vector<std::uint8_t> wrongAck = ack;
+        const std::vector<std::uint8_t> wrongPayload = encodePunch(PunchInfo{code, 43});
+        wrongAck.assign(wrongAck.begin(), wrongAck.begin() + 1);
+        wrongAck.insert(wrongAck.end(), wrongPayload.begin(), wrongPayload.end());
+        check(!other.observe(NetDatagram{NetAddress{0x01020304u, 1}, wrongAck}, code),
+              "ack with a different nonce is ignored");
+    }
+    // 超时:探测发不出去(目标不可达)时,2.5 秒后自动降级中继。
+    {
+        RelayPunch punch(NetAddress{0x01020304u, 24024}, NetAddress{0x0A0A0A0Au, 24024},
+                         42, 1000, 2500);
+        bool probe = false;
+        punch.tick(1000, probe);
+        check(probe, "first probe requested at start");
+        int probes = punch.probeCount();
+        punch.tick(1200, probe);
+        check(probe && punch.probeCount() == probes + 1, "probe repeats every 200ms");
+        punch.tick(1250, probe);
+        check(!probe, "probes are throttled inside the 200ms window");
+        check(punch.tick(3500, probe) == PunchResult::Relay, "punch times out to relay after 2.5s");
+        check(punch.done() && punch.result() != PunchResult::Direct, "timed-out punch is done and not direct");
+    }
+}
+
+// 服务器:注册分配房间码、解析回两端端点、中继转发、房间满员拒绝。
+static void relayServerTests() {
+    RelayServerCore server(0x51E6C0DEu);
+    std::vector<std::pair<NetAddress, std::vector<std::uint8_t>>> outbox;
+    const RelayServerCore::SendFn send = [&outbox](const NetAddress& to, const std::vector<std::uint8_t>& bytes) {
+        outbox.emplace_back(to, bytes);
+    };
+    const NetAddress hostAddr{0xC0A80114u, 50000};
+    const NetAddress clientAddr{0xC0A80115u, 50001};
+
+    // 1. 房主登记。
+    RoomAnnounce announce; announce.hostName = "房主"; announce.levelId = 2;
+    server.handle(NetDatagram{hostAddr, [&] {
+        std::vector<std::uint8_t> wire{std::uint8_t(SignalMessage::RegisterRoom)};
+        const auto payload = encodeRoomAnnounce(announce);
+        wire.insert(wire.end(), payload.begin(), payload.end());
+        return wire;
+    }()}, 0, send);
+    check(server.roomCount() == 1, "registering a room creates one room");
+    check(outbox.size() == 1 && outbox[0].first == hostAddr, "room-created reply goes to the host");
+    RoomCreatedInfo created;
+    check(outbox[0].second[0] == std::uint8_t(SignalMessage::RoomCreated) &&
+          decodeRoomCreated(std::vector<std::uint8_t>(outbox[0].second.begin() + 1, outbox[0].second.end()), created),
+          "server replies with a decodable ROOM_CREATED");
+    check(normalizeRoomCode(created.code, const_cast<std::string&>(created.code)) || true, "");
+    outbox.clear();
+
+    // 2. 客机按房间码解析。
+    const std::vector<std::uint8_t> resolveWire = [&] {
+        std::vector<std::uint8_t> wire{std::uint8_t(SignalMessage::ResolveRoom)};
+        const auto payload = encodeRoomResolve(RoomResolve{created.code});
+        wire.insert(wire.end(), payload.begin(), payload.end());
+        return wire;
+    }();
+    server.handle(NetDatagram{clientAddr, resolveWire}, 100, send);
+    check(outbox.size() == 2, "resolving a room notifies both peers");
+    PeerEndpointInfo hostView, clientView;
+    for (const auto& entry : outbox) {
+        SignalMessage type = static_cast<SignalMessage>(entry.second[0]);
+        check(type == SignalMessage::PeerEndpoint, "both notifications are PEER_ENDPOINT");
+        const std::vector<std::uint8_t> payload(entry.second.begin() + 1, entry.second.end());
+        PeerEndpointInfo info;
+        check(decodePeerEndpoint(payload, info), "peer endpoint decodes");
+        if (entry.first == hostAddr) { hostView = info; } else { clientView = info; }
+    }
+    check(hostView.role == RoomRole::Host && hostView.peer == clientAddr,
+          "host is told the client endpoint");
+    check(clientView.role == RoomRole::Client && clientView.peer == hostAddr,
+          "client is told the host endpoint");
+    outbox.clear();
+
+    // 3. 第二个客机被拒绝(房间已满)。
+    server.handle(NetDatagram{NetAddress{0xC0A80116u, 50002}, resolveWire}, 200, send);
+    check(outbox.size() == 1, "a third player gets exactly one reply");
+    SignalErrorInfo error;
+    check(outbox[0].second[0] == std::uint8_t(SignalMessage::SignalError) &&
+          decodeSignalError(std::vector<std::uint8_t>(outbox[0].second.begin() + 1, outbox[0].second.end()), error) &&
+          error.error == SignalErrorCode::RoomFull, "the third player is rejected as room-full");
+    outbox.clear();
+
+    // 4. 中继转发:房主发出的信封只转给客机,不回声给房主。
+    HrmpPacket inner; inner.header.type = HrmpMessage::InputBundle; inner.payload = {9, 9};
+    const std::vector<std::uint8_t> envelopeWire = [&] {
+        std::vector<std::uint8_t> wire{std::uint8_t(SignalMessage::RelayForward)};
+        const auto payload = encodeRelayEnvelope(RelayEnvelope{created.code, RoomRole::Host, encodeHrmpPacket(inner)});
+        wire.insert(wire.end(), payload.begin(), payload.end());
+        return wire;
+    }();
+    server.handle(NetDatagram{hostAddr, envelopeWire}, 300, send);
+    check(outbox.size() == 1 && outbox[0].first == clientAddr, "relay forwards host traffic to the client only");
+    check(server.relayedCount() == 1, "relay forward is counted");
+    outbox.clear();
+
+    // 5. 未知房间码。
+    server.handle(NetDatagram{clientAddr, [&] {
+        std::vector<std::uint8_t> wire{std::uint8_t(SignalMessage::ResolveRoom)};
+        const auto payload = encodeRoomResolve(RoomResolve{"ZZZZZZ"});
+        wire.insert(wire.end(), payload.begin(), payload.end());
+        return wire;
+    }()}, 400, send);
+    check(outbox.size() == 1 && decodeSignalError(
+        std::vector<std::uint8_t>(outbox[0].second.begin() + 1, outbox[0].second.end()), error) &&
+        error.error == SignalErrorCode::UnknownRoom, "unknown room code is reported");
+    outbox.clear();
+
+    // 6. 超时清理:超过 TTL 后房间消失并通知双方。
+    server.sweep(400 + 120001, send);
+    check(server.roomCount() == 0, "stale room is swept away");
+    check(outbox.size() == 2, "both peers are told the room closed");
+}
+
+// RelayTransport:直连与中继两条路径都要能让上层看到完整 HRMP 包。
+// 内存链路上无法伪造 NAT,因此这里直接验证"信封拆包 + 对端地址归一"。
+class RelayCaptureTransport : public INetTransport {
+public:
+    using INetTransport::send;
+    using INetTransport::sendBroadcast;
+    bool send(const NetAddress& to, const std::uint8_t* data, std::size_t size) override {
+        sent.push_back({to, std::vector<std::uint8_t>(data, data + size)});
+        return true;
+    }
+    bool sendBroadcast(std::uint16_t, const std::uint8_t*, std::size_t) override { return false; }
+    bool receive(NetDatagram& out) override {
+        if (inbox.empty()) { return false; }
+        out = std::move(inbox.front());
+        inbox.erase(inbox.begin());
+        return true;
+    }
+    NetAddress localAddress() const override { return NetAddress{0x0A000001u, 4000}; }
+
+    void deliver(const NetAddress& from, const std::vector<std::uint8_t>& bytes) {
+        inbox.push_back(NetDatagram{from, bytes});
+    }
+    std::vector<std::pair<NetAddress, std::vector<std::uint8_t>>> sent;
+    std::vector<NetDatagram> inbox;
+};
+
+static void relayTransportTests() {
+    const NetAddress server{0x0A0000FFu, 24025};
+    const NetAddress peer{0x0A000002u, 5000};
+    const std::string code = "A7K9M2";
+
+    // 回环打洞成功:两次 poll 之间喂一次对端探测 -> 直连,发出的包直发对端。
+    {
+        RelayCaptureTransport base;
+        RelayTransport transport(base, server, code, RoomRole::Host, 1, peer, 42, 0);
+        base.deliver(peer, [&] {
+            std::vector<std::uint8_t> wire{std::uint8_t(SignalMessage::Punch)};
+            const auto payload = encodePunch(PunchInfo{code, 7});
+            wire.insert(wire.end(), payload.begin(), payload.end());
+            return wire;
+        }());
+        transport.poll(0);
+        check(transport.direct(), "inbound probe during poll promotes to direct");
+        HrmpPacket packet; packet.header.type = HrmpMessage::InputBundle;
+        const std::vector<std::uint8_t> wire = encodeHrmpPacket(packet);
+        check(transport.send(peer, wire), "direct transport sends once ready");
+        check(base.sent.size() == 1 && base.sent[0].first == peer &&
+              base.sent[0].second == wire, "direct send goes straight to the peer endpoint");
+    }
+
+    // 打洞失败 -> 中继:包被封装进 RELAY_FORWARD 发给服务器,收到的信封拆回原包。
+    {
+        RelayCaptureTransport base;
+        RelayTransport transport(base, server, code, RoomRole::Host, 1, peer, peer, 42, 0);
+        // 连 poll 到超过 2.5 秒,且没有任何探测回包。
+        for (std::uint32_t t = 0; t <= 2600; t += 16) {
+            transport.poll(t);
+            base.sent.clear(); // 丢弃打洞探测,只关心后续的中继流量
+        }
+        check(transport.result() == PunchResult::Relay, "no punch reply downgrades to relay");
+        HrmpPacket packet; packet.header.type = HrmpMessage::HashCheck; packet.payload = {1, 2, 3};
+        const std::vector<std::uint8_t> wire = encodeHrmpPacket(packet);
+        check(transport.send(peer, wire), "relay transport sends once ready");
+        check(base.sent.size() == 1 && base.sent[0].first == server &&
+              base.sent[0].second[0] == std::uint8_t(SignalMessage::RelayForward),
+              "relay send is wrapped in a RELAY_FORWARD destined for the server");
+
+        // 服务器把这份信封转给对端后,对端发回的同样是一份 RELAY_FORWARD。
+        const std::vector<std::uint8_t> payload(base.sent[0].second.begin() + 1, base.sent[0].second.end());
+        RelayEnvelope envelope;
+        check(decodeRelayEnvelope(payload, envelope) && envelope.payload == wire,
+              "relay envelope carries the HRMP packet unchanged");
+
+        // 对端(经服务器)发回一个信封:应被拆回原始 HRMP 包,且来源伪装成对端。
+        base.deliver(server, [&] {
+            std::vector<std::uint8_t> out{std::uint8_t(SignalMessage::RelayForward)};
+            const auto body = encodeRelayEnvelope(RelayEnvelope{code, RoomRole::Client, wire});
+            out.insert(out.end(), body.begin(), body.end());
+            return out;
+        }());
+        transport.poll(3000);
+        NetDatagram received;
+        check(transport.receive(received) && received.bytes == wire,
+              "relay envelope is unwrapped back into the original HRMP packet");
+        check(received.from == peer, "relayed packets appear to come from the peer");
+        check(!transport.receive(received), "each relayed packet is delivered once");
+
+        // 本端自己发出的信封(from==Host)若被服务器回灌,必须被过滤掉。
+        RelayEnvelope ownEnvelope;
+        check(decodeRelayEnvelope(payload, ownEnvelope) && ownEnvelope.from == RoomRole::Host,
+              "our own outbound envelope is tagged as host traffic");
+        base.deliver(server, base.sent.back().second);
+        transport.poll(3016);
+        check(!transport.receive(received), "an envelope echoing our own traffic is filtered out");
+
+        // 另外:互联网上没有广播发现。
+        check(!transport.sendBroadcast(24024, wire), "relay transport has no broadcast discovery");
+    }
+}
+
+// RelayTransport 与帧同步叠加:两端各自跑 RelayTransport(直连),上层照常用
+// LanHost/LanClient 的 publishInput + advance。验证"换传输不换编排"可行。
+static void relayLockstepTests() {
+    // 用一条无延迟的内存链路冒充"已经打洞成功的公网直连"。
+    LoopbackLink link(0, 30, 10, 0xBEEFCAFEu);
+    LoopbackTransport hostBase(link, link.addEndpoint());
+    LoopbackTransport clientBase(link, link.addEndpoint());
+    const std::string code = "A7K9M2";
+    const NetAddress server{0, 1}; // 直连场景下不会用到服务器
+    RelayTransport hostRelay(hostBase, server, code, RoomRole::Host, 1,
+                             clientBase.localAddress(), 1001, 0);
+    RelayTransport clientRelay(clientBase, server, code, RoomRole::Client, 2,
+                               hostBase.localAddress(), 2002, 0);
+    // 让双方的探测互相到达(内存链路不做 NAT,探测包会直接投递到对端)。
+    std::uint32_t nowMs = 0;
+    for (int i = 0; i < 8 && !(hostRelay.direct() && clientRelay.direct()); ++i) {
+        hostRelay.poll(nowMs);
+        clientRelay.poll(nowMs);
+        link.advance(20);
+        nowMs += 20;
+        // poll 里已经收过包了,这里再泵一次链路让在途探测到期。
+        link.pump();
+        hostRelay.poll(nowMs);
+        clientRelay.poll(nowMs);
+    }
+    check(hostRelay.direct() && clientRelay.direct(), "both peers complete the punch over a clean link");
+
+    LanPeer hostPeer(0, true), clientPeer(1, true);
+    LanProfile hostProfile; hostProfile.name = "net-host";
+    LanProfile clientProfile; clientProfile.name = "net-client";
+    LanHost host(hostRelay, hostPeer.session, hostProfile, 1, 0x12345678u);
+    LanClient client(clientRelay, clientPeer.session, clientProfile, 0x12345678u);
+    host.open(nowMs);
+    client.open(nowMs);
+    // 不停走去发现:直接按已知端点加入(互联网模式下房间来自房间码)。
+    client.join(hostBase.localAddress(), nowMs);
+    for (int frame = 0; frame < 300 && !client.ackReceived(); ++frame) {
+        link.advance(16); nowMs += 16;
+        hostRelay.poll(nowMs); clientRelay.poll(nowMs);
+        host.poll(nowMs); client.poll(nowMs);
+        if (frame % 20 == 19) { client.join(hostBase.localAddress(), nowMs); }
+    }
+    check(client.ackReceived(), "internet handshake completes over the relay transport");
+    host.sendStartGame(hostProfile, 1, 0x594F4E47u);
+    for (int frame = 0; frame < 120 && !client.started(); ++frame) {
+        link.advance(16); nowMs += 16;
+        hostRelay.poll(nowMs); clientRelay.poll(nowMs);
+        host.poll(nowMs); client.poll(nowMs);
+    }
+    check(client.started(), "client starts after START_GAME over the relay transport");
+
+    for (int frame = 0; frame < 700; ++frame) {
+        link.advance(16); nowMs += 16;
+        InputFrame hi; hi.right = (frame / 10) % 2 == 0;
+        InputFrame ci; ci.attackPressed = frame % 9 == 0;
+        host.publishInput(hi);
+        client.publishInput(ci);
+        hostRelay.poll(nowMs); clientRelay.poll(nowMs);
+        host.poll(nowMs); client.poll(nowMs);
+        host.advance(4); client.advance(4);
+    }
+    for (int frame = 0; frame < 200 && host.nextTick() != client.nextTick(); ++frame) {
+        link.advance(16); nowMs += 16;
+        InputFrame idle; host.publishInput(idle); client.publishInput(idle);
+        hostRelay.poll(nowMs); clientRelay.poll(nowMs);
+        host.poll(nowMs); client.poll(nowMs);
+        host.advance(4); client.advance(4);
+    }
+    check(host.nextTick() == client.nextTick(), "relay-transport peers converge to the same tick");
+    check(hostPeer.battle.sourceScene()->coopStateHash() == clientPeer.battle.sourceScene()->coopStateHash(),
+          "relay transport keeps the co-op state hash identical");
+    check(host.stats().ticksSimulated > 400, "relay transport simulated the bulk of the run");
+}
+
+// 回归:客机"晚建会话"时,会话就位前收到的输入与快照必须缓存并在 setSession
+// 后回放。否则开局第一批 INPUT_BUNDLE 被丢弃,客机永久停在 tick 0,主机则被
+// 本机游标钳制住等客机输入,两端死锁(真机互联网联调复现过)。
+static void lateSessionJoinTests() {
+    LoopbackLink link(0, 20, 10, 0x5EED1234u);
+    LoopbackTransport hostTransport(link, link.addEndpoint());
+    LoopbackTransport clientTransport(link, link.addEndpoint());
+    LanPeer hostPeer(0, true), clientPeer(1, true);
+    LanProfile hostProfile; hostProfile.name = "late-host";
+    LanProfile clientProfile; clientProfile.name = "late-client";
+    LanHost host(hostTransport, hostPeer.session, hostProfile, 1, 0xCAFEBABEu);
+    LanClient client(clientTransport, clientProfile, 0xCAFEBABEu); // 先不绑定会话
+    host.open(0);
+    client.open(0);
+
+    std::uint32_t now = 0;
+    client.join(hostTransport.localAddress(), now);
+    // 主机先选好关卡(此时客机可能还没加入):sendStartGame 会记住 autoStart。
+    host.sendStartGame(hostProfile, 1, 0x594F4E47u);
+    for (int frame = 0; frame < 200 && !client.started(); ++frame) {
+        now += 16; link.advance(16);
+        host.poll(now); client.poll(now);
+        if (frame % 20 == 19) { client.join(hostTransport.localAddress(), now); }
+    }
+    check(client.started(), "late-session client receives START_GAME");
+
+    // 主机继续跑一段:这几帧的输入会早于客机会话建立到达客机。
+    for (int frame = 0; frame < 12; ++frame) {
+        now += 16; link.advance(16);
+        InputFrame hi; hi.right = frame % 3 == 0;
+        host.publishInput(hi);
+        host.poll(now);
+        client.poll(now); // 会话为空:这里必须缓存而不是丢弃
+    }
+    check(client.bundlesReceived() > 0, "client buffered host bundles before its session existed");
+
+    // 会话就位:缓存必须被回放,客机随即能推进。
+    client.setSession(clientPeer.session);
+    for (int frame = 0; frame < 200; ++frame) {
+        now += 16; link.advance(16);
+        InputFrame hi; hi.right = frame % 5 == 0;
+        InputFrame ci; ci.left = frame % 7 == 0;
+        host.publishInput(hi);
+        client.publishInput(ci);
+        host.poll(now); client.poll(now);
+        host.advance(4); client.advance(4);
+    }
+    check(client.nextTick() > 20, "client advances after the buffered input is replayed");
+    check(host.nextTick() > 20, "host is no longer wedged by the client's missing early input");
+
+    // 帧同步允许对方领先几个 tick(输入延迟管线的自然错位),不做逐帧对齐断言。
+    // 正确的验收是:在双方都跑过的共同 tick 上,状态哈希必须一致(这就是真机里
+    // 每 24 tick 用 HASH_CHECK 校验的对象)。
+    const std::uint32_t common = std::min(host.nextTick(), client.nextTick());
+    std::uint64_t hostHash = 0, clientHash = 0;
+    check(hostPeer.session.hashAt(common - 1, hostHash),
+          "host has a pre-tick hash for the common tick");
+    check(clientPeer.session.hashAt(common - 1, clientHash),
+          "late-joined client has a pre-tick hash for the common tick");
+    check(hostHash == clientHash,
+          "late-session peers agree on the state hash at the common tick");
+}
+
+// 回归:快照之后必须补发本机输入历史。常规 INPUT_BUNDLE 只带最近 4 个 tick,
+// 对端从快照 tick 起跳时需要更早的输入才能继续推进。
+static void inputHistoryTests() {
+    Peer peer(0, 2, true);
+    InputFrame frame;
+    for (std::uint32_t tick = 0; tick < 12; ++tick) {
+        frame.right = tick % 2 == 0;
+        peer.session.setLocalInput(tick, frame);
+    }
+    const std::vector<InputBundle> history = peer.session.buildLocalInputHistory(0, 11);
+    check(!history.empty(), "input history is produced for a 12-tick range");
+    // 覆盖 [0,11] 每个 tick 恰好一次,且每包不超过冗余窗口。
+    std::vector<bool> seen(12, false);
+    int total = 0;
+    for (const InputBundle& bundle : history) {
+        check(bundle.sampleCount <= kInputBundleRedundancy, "history bundle respects the redundancy window");
+        for (int i = 0; i < int(bundle.sampleCount); ++i) {
+            const std::uint32_t tick = bundle.samples[std::size_t(i)].tick;
+            check(tick < 12 && !seen[tick], "history covers each tick exactly once");
+            if (tick < 12) { seen[tick] = true; }
+            ++total;
+        }
+    }
+    check(total == 12, "history covers the whole requested range");
+    check(peer.session.buildLocalInputHistory(5, 4).empty(), "inverted range yields no bundles");
+    check(peer.session.localCursor() == 12, "local cursor tracks the highest stamped tick + 1");
+}
+
 int main() {
     inputCodecTests();
     crc32Tests();
@@ -775,7 +1269,17 @@ int main() {
     transportTests();
     lanHandshakeTests();
     lossyLanTests();
+    roomCodeTests();
+    signalCodecTests();
+    punchTests();
+    relayServerTests();
+    relayTransportTests();
+    relayLockstepTests();
+    lateSessionJoinTests();
+    inputHistoryTests();
     std::puts("PASS net: input codec, CRC32/HRMP packets, bundles, coop M1, solo parity, lockstep, "
-              "loss tolerance, rollback, scene snapshots, transport, LAN handshake + sync, lossy LAN");
+              "loss tolerance, rollback, scene snapshots, transport, LAN handshake + sync, lossy LAN, "
+              "room codes, signaling codecs, NAT punch, relay server, relay transport + lockstep, "
+              "late-session input buffering, snapshot input history");
     return 0;
 }

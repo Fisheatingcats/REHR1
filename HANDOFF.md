@@ -25,7 +25,7 @@
   - **M1 本地双人**：`SourceScene` 支持第二主角（`hero2_` + `growth2_`），`tickCoop(PlayerInputs)` 同帧驱动两位玩家；单人 `stateHash()` 保持逐字节不变（7200 tick 金样本回归通过）；主菜单“双人游戏”子菜单已接通本地双人开局。
   - **M2 传输抽象与帧同步**：`game/net_transport.hpp`（`INetTransport` / `LoopbackTransport`，带丢包/延迟/抖动的确定性链路）、`platform/net_udp.hpp`（Windows Winsock2 / POSIX / Switch libnx bsd）、`game/net_session`（输入延迟确定性帧同步 + 回滚快照 + 哈希校验）、`game/snapshot_io.hpp`（`SourceScene` 完整状态序列化）。CTest 覆盖 10% 丢包 + 抖动链路下两端收敛到同一 `coopStateHash()`。
   - **M3 局域网联机**：`game/net_lan`（HRMP/1 之上的 LAN 编排层）：UDP 24024 广播发现、两阶段握手（JOIN_ACK → START_GAME，START_GAME 每 500ms 重发直至收到对端输入）、输入包冗余窗口、每 24 tick 权威哈希校验、每 96 tick（及每 2 秒兜底）完整快照下发与客机按需采纳、快照按 1200 字节分片重组。菜单新增“局域网：创建房间 / 查找房间”，PC 两端 `--lan-host PORT` / `--lan-client HOST PORT` 已实测 6000 帧同 tick 同哈希且零重同步。
-  - **M4 互联网房间码与中继**：尚未实现。
+  - **M4 互联网房间码与中继**：`game/net_rooms`（6 位房间码与信令消息编解码）、`game/net_relay`（`RelayPunch` NAT 打洞状态机 + `RelayTransport` 直连/中继双路径传输层）、`game/net_relay_server`（`RelayServerCore` 房间撮合：登记→房间码、解析→双方公网端点、RelayForward 按角色转发，TTL 过期清理）、`tools/relay_server.cpp`（独立 `relay_server` 中继服务器，`--port`/`--ttl`）。互联网模式（`lanMode` 3/4）把 LAN 编排层原样跑在 `RelayTransport` 上，菜单新增“互联网：创建房间 / 输入房间码加入”，Switch 端用系统软键盘输入房间码。PC 双进程 `--net-host SERVER`/`--net-client SERVER CODE` 已实测 6000 tick 两端同 tick、同 `coopStateHash`、零重同步（直连与中继路径均验证）。修复了客机晚建会话时开局输入被丢导致的死锁（会话前缓冲输入/快照，`sendSnapshotNow` 补发输入历史）。
 
 ---
 
@@ -59,6 +59,9 @@ D:\WorkSpace\switch-wsl\projects\hero-road-switch\
 │   ├── net_transport.hpp / .cpp  # INetTransport 抽象 + LoopbackTransport（丢包/延迟/抖动确定性链路）
 │   ├── net_session.hpp / .cpp    # 输入延迟确定性帧同步、回滚快照、权威哈希校验
 │   ├── net_lan.hpp / .cpp        # 局域网编排：广播发现、JOIN/START 握手、输入冗余、哈希校验、快照分片
+│   ├── net_rooms.hpp / .cpp      # 6 位房间码与信令消息（REGISTER/RESOLVE/PUNCH/RELAY_FORWARD 等）编解码
+│   ├── net_relay.hpp / .cpp      # RelayPunch NAT 打洞状态机 + RelayTransport 直连/中继双路径传输层
+│   ├── net_relay_server.hpp / .cpp  # RelayServerCore：房间登记/解析/按角色转发/TTL 过期清理
 │   └── snapshot_io.hpp           # SnapshotWriter/SnapshotReader（LEB128 + zigzag）
 ├── platform/
 │   ├── host.hpp                  # 跨平台宿主接口（SD 初始化、swkbd、ensureDirTree、commitStorage、boot.log）
@@ -68,7 +71,10 @@ D:\WorkSpace\switch-wsl\projects\hero-road-switch\
 │   ├── audio.hpp / audio_limit.hpp
 │   ├── font.hpp / font.cpp       # TrueType 字体渲染
 │   ├── resource_pack.hpp / .cpp  # HRRS 外置资源包读取（resources.bin，含 64 位文件偏移与 CRC 校验）
-│   └── sdl_main.cpp              # SDL 主循环、UI 渲染、触屏/手柄/键盘、+设置与多账号存档界面
+│   └── sdl_main.cpp              # SDL 主循环、UI 渲染、触屏/手柄/键盘、+设置与多账号存档界面、联机菜单
+├── tools/
+│   ├── relay_server.cpp          # 独立互联网中继/信令服务器（relay_server.exe，--port/--ttl）
+│   └── check_switch_net.sh       # Switch 交叉语法检查（net_udp/net_lan/source_scene）
 ├── packaging/
 │   ├── npdm.json                 # Switch 进程权限描述
 │   ├── logo.jpg                  # 原始游戏图标备份
@@ -180,9 +186,9 @@ sdmc:/switch/hero-road/
 2. **替换最终游戏图标**：
    - 将您的 GPT 终版方图转换为 256×256 Baseline JPEG 覆盖 `packaging/icon.jpg`（备份覆盖 `packaging/logo.jpg`），重新运行 `build_switch.py`。
 3. **多人联机后续工作**：
-   - M1（本地双人）、M2（传输层 + 帧同步）、M3（局域网）已完成，见 [multiplayer-architecture.md](file:///D:/WorkSpace/switch-wsl/projects/hero-road-switch/docs/multiplayer-architecture.md) 路线图。
-   - **待真机联调（M3 收尾）**：两台 Switch 之间、以及 PC ↔ Switch 跨端同 Wi-Fi 实测 24024 广播发现与整局同步；Switch 端依赖 `platform/net_udp.cpp` 中的 `socketInitializeDefault()`，应在 `host::initialize()` 之后、进入局域网菜单前完成初始化，退出时 `socketExit()`。
-   - **M4**：房间码撮合与 NAT 穿透/中继服务（Go/Rust 轻量服务），联调掉线自动降级。
+   - M1（本地双人）、M2（传输层 + 帧同步）、M3（局域网）、M4（互联网房间码与中继）已完成，见 [multiplayer-architecture.md](file:///D:/WorkSpace/switch-wsl/projects/hero-road-switch/docs/multiplayer-architecture.md) 路线图。
+   - **待真机联调（M3/M4 收尾）**：两台 Switch 之间、以及 PC ↔ Switch 跨端同 Wi-Fi 实测 24024 广播发现与整局同步；公网经 `relay_server` 实测互联网房间码加入与 NAT 打洞/中继。Switch 端依赖 `platform/net_udp.cpp` 中的 `socketInitializeDefault()`，应在 `host::initialize()` 之后、进入局域网菜单前完成初始化，退出时 `socketExit()`。
+   - **M4 部署**：公网主机运行 `tools/relay_server.cpp` 编译出的 `relay_server --port 24025`（默认 TTL 120s），Switch 端 `--net-host SERVER:PORT` / `--net-client SERVER:PORT CODE` 接入；打洞成功走 P2P 直连，失败自动降级服务器中继。
    - **PC 双进程自测命令**（无头冒烟，验证端到端同步）：
      ```text
      hero-road.exe --resource-pack dist/resources.bin --levels-dir <关卡目录> --smoke-ticks 2000 --lan-host 24100
@@ -191,3 +197,12 @@ sdmc:/switch/hero-road/
      建议用 `--smoke-ticks`（按共同仿真 tick 收尾）而不是 `--smoke-frames`：两端场景载入时机不同，
      按帧数收尾会留下 0~3 个 tick 的启动偏差，容易被误判成不同步。以 tick 收尾时两端末行的
      `ticks=` / `hash=` 必须逐字节一致，且 `lan_session ... resynced=0 failed=0`。
+   - **互联网房间码自测（M4）**：先起中继服务器，再分别起主机与客机（房间码从主机 stderr 的
+     `net_room_created code=XXXXXX` 取，须在 120s TTL 内让客机加入）：
+     ```text
+     relay_server --port 24025
+     hero-road.exe --resource-pack dist/resources.bin --levels-dir <关卡目录> --smoke-ticks 2000 --net-host 127.0.0.1:24025
+     hero-road.exe --resource-pack dist/resources.bin --levels-dir <关卡目录> --smoke-ticks 2000 --net-client 127.0.0.1:24025 <CODE>
+     ```
+     两端末行同样必须同 tick 同 hash；主机 stderr 里 `net_punch_done direct=1` 表示直连成功，
+     `direct=0` 表示对称 NAT 降级中继（两条路径都已验证收敛）。

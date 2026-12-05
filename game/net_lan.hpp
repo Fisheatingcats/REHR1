@@ -129,6 +129,8 @@ public:
             std::uint32_t resourceCrc, std::uint32_t seed = 0x594F4E47u);
     // 换绑会话(关卡重建后)。会清空握手进度,让客机重新加入。
     void setSession(LockstepSession& session);
+    // 换绑传输(互联网打洞完成后从 UDP 切到 RelayTransport)。
+    void setTransport(INetTransport& transport);
     void setLevel(int levelId) { levelId_ = levelId; }
     void resetHandshake();
 
@@ -143,6 +145,11 @@ public:
 
     bool clientJoined() const { return peerJoined_; }
     bool started() const { return started_; }
+    // 诊断:客机是否已回送输入(START_GAME 已送达)。
+    bool peerBundleArrived() const { return peerBundleArrived_; }
+    // 诊断:publishInput 调用次数 / 实际广播的输入包数。
+    std::uint32_t publishCount() const { return publishCount_; }
+    std::uint32_t bundlesSent() const { return bundlesSent_; }
     const LanHandshake& handshake() const { return handshake_; }
     std::uint32_t nextTick() const;
     SessionStats stats() const { return session_ ? session_->stats() : SessionStats{}; }
@@ -162,7 +169,9 @@ private:
                 std::uint16_t flags = 0);
     void broadcastBundle();
 
-    INetTransport& transport_;
+    // 传输层指针:局域网绑 UdpTransport;互联网打洞完成后可换绑 RelayTransport。
+    // 用指针而不是引用,是因为引用成员无法重新绑定,setTransport(互联网切换)无效。
+    INetTransport* transport_ = nullptr;
     LockstepSession* session_ = nullptr;
     LanProfile profile_;
     int levelId_ = 1;
@@ -182,6 +191,8 @@ private:
     std::uint32_t lastStartMs_ = 0;     // 上次发送 START_GAME 的时间(重发用)
     std::uint32_t lastSnapshotMs_ = 0;  // 上次按真实时间补发快照的时间(死锁兜底)
     bool peerBundleArrived_ = false;    // 客机已回送输入(START_GAME 已送达)
+    std::uint32_t publishCount_ = 0;    // 诊断:publishInput 调用次数
+    std::uint32_t bundlesSent_ = 0;     // 诊断:实际广播的输入包数
 };
 
 // 客机侧:发现、加入、跟随主机。会话同样可以晚绑定。
@@ -191,6 +202,8 @@ public:
               std::uint32_t resourceCrc);
     LanClient(INetTransport& transport, LanProfile profile, std::uint32_t resourceCrc);
     void setSession(LockstepSession& session);
+    // 换绑传输(互联网打洞完成后从 UDP 切到 RelayTransport)。
+    void setTransport(INetTransport& transport);
 
     void open(std::uint32_t nowMs);
     // 发起一次房间发现广播。
@@ -211,6 +224,10 @@ public:
     SessionStats stats() const { return session_ ? session_->stats() : SessionStats{}; }
     void clearRooms() { rooms_.clear(); }
     std::uint32_t nextTick() const;
+    // 诊断计数:收到的对端输入包 / 采纳的权威快照。互联网联调时用来区分
+    // "包没到"与"包到了但会话用不上"两种卡死。
+    std::uint32_t bundlesReceived() const { return bundlesReceived_; }
+    std::uint32_t snapshotsAdopted() const { return snapshotsAdopted_; }
 
 private:
     void handleDatagram(const NetDatagram& datagram, std::uint32_t nowMs);
@@ -220,8 +237,15 @@ private:
     void broadcastBundle();
     void checkAuthoritative(std::uint32_t tick, std::uint64_t hash);
     void resolvePendingChecks();
+    // 会话尚未绑定时(客机刚收到 START_GAME、还没载入关卡)先缓存对端输入与
+    // 完整快照,等 setSession 后回放。否则这些包会被静默丢弃,客机永久停在
+    // tick 0 等主机的早期输入,而主机等客机的输入,双方卡死。
+    void bufferBeforeSession(const InputBundle& bundle);
+    void bufferBeforeSession(std::uint32_t tick, const std::vector<std::uint8_t>& snapshot);
+    void flushBeforeSession();
 
-    INetTransport& transport_;
+    // 传输层指针:局域网绑 UdpTransport;互联网打洞完成后可换绑 RelayTransport。
+    INetTransport* transport_ = nullptr;
     LockstepSession* session_ = nullptr;
     LanProfile profile_;
     std::uint32_t resourceCrc_ = 0;
@@ -238,6 +262,11 @@ private:
     struct TickHash { std::uint32_t tick; std::uint64_t hash; };
     std::vector<TickHash> pendingChecks_; // 主机先于本机模拟到达的哈希
     bool needsResync_ = false;
+    // 会话绑定前的缓存(见 bufferBeforeSession 注释)。
+    std::vector<InputBundle> preSessionBundles_;
+    std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>> preSessionSnapshots_;
+    std::uint32_t bundlesReceived_ = 0;
+    std::uint32_t snapshotsAdopted_ = 0;
 };
 
 } // namespace heroroad

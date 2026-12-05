@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 option(HERO_ROAD_BUILD_APP "Build the SDL2 desktop frontend" ON)
 
-add_library(hero_road_core game/battle.cpp game/level.cpp game/source_scene.cpp game/net_protocol.cpp game/net_session.cpp game/net_transport.cpp game/net_lan.cpp)
+add_library(hero_road_core game/battle.cpp game/level.cpp game/source_scene.cpp game/net_protocol.cpp game/net_session.cpp game/net_transport.cpp game/net_lan.cpp game/net_rooms.cpp game/net_relay.cpp game/net_relay_server.cpp)
 target_include_directories(hero_road_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 # SDL2 is only available for the app target, so font.hpp is not part of the core library.
 if(MSVC)

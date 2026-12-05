@@ -10,6 +10,8 @@
 #include "game/role_selection.hpp"
 #include "game/entry_menu.hpp"
 #include "game/net_lan.hpp"
+#include "game/net_relay.hpp"
+#include "game/net_rooms.hpp"
 #include "game/net_session.hpp"
 #include "platform/net_udp.hpp"
 #include "game/input_mapping.hpp"
@@ -1547,18 +1549,34 @@ void drawLanMenuPage(SDL_Renderer* renderer, const EntryAssets& entry, int artIn
         if (font.ready()) { font.draw(renderer, str, x, y, tint, px); }
         else { text(renderer, x, y, str, 1, tint); }
     };
-    drawText(menu.page() == EntryPage::LanMenu ? "LOCAL NETWORK" : "LAN ROOMS",
+    drawText(menu.page() == EntryPage::LanMenu ? "LOCAL NETWORK"
+             : menu.page() == EntryPage::NetMenu ? "INTERNET"
+             : menu.page() == EntryPage::NetClient ? "JOIN ROOM" : "LAN ROOMS",
              350, 214, gold, 18);
     int rowY = 252;
-    if (menu.page() == EntryPage::LanMenu) {
+    if (menu.page() == EntryPage::LanMenu || menu.page() == EntryPage::NetMenu) {
+        // 主机页:创建/加入/返回。局域网待客中显示"等客机加入";互联网主机要
+        // 等服务器分配房间码后分享给客机。第 0 行使鼠标/触屏"创建"也可用。
         const char* labels[3] = {"CREATE ROOM (HOST)", "JOIN ROOM (CLIENT)", "BACK"};
         for (int i = 0; i < 3; ++i) {
             const bool sel = menu.selection() == i;
             drawText(labels[i], 366, rowY + i * 40, sel ? white : SDL_Color{170, 186, 204, 255}, 16);
             if (sel) { drawText(">", 348, rowY + i * 40, gold, 16); }
         }
+    } else if (menu.page() == EntryPage::NetClient) {
+        // 互联网客机页:输入房间码 + 连接(第 0 行) / 返回(第 1 行)。
+        const char* labels[2] = {"CONNECT  " /* 房间码由 status 显示 */, "BACK"};
+        const std::string code = menu.roomCode();
+        for (int i = 0; i < 2; ++i) {
+            const bool sel = menu.selection() == i;
+            const char* text = i == 0
+                ? (code.empty() ? "ENTER ROOM CODE..." : code.c_str())
+                : labels[1];
+            drawText(text, 366, rowY + i * 40, sel ? white : SDL_Color{170, 186, 204, 255}, 16);
+            if (sel) { drawText(">", 348, rowY + i * 40, gold, 16); }
+        }
     } else {
-        // 客机页:房间列表 + "扫描中…" 状态 + 返回。
+        // 局域网客机页:房间列表 + "扫描中…" 状态 + 返回。
         const int roomCount = menu.lanRoomCount();
         if (roomCount == 0) {
             drawText("no rooms found yet...", 366, rowY, SDL_Color{150, 164, 180, 255}, 15);
@@ -3384,6 +3402,9 @@ int main(int argc, char** argv) {
     // 对比哈希(联机时仿真 tick 会因握手/载入而滞后于显示帧)。
     int smokeTicks = 0;
     bool smokeEntry = false;
+    // --smoke-netmenu walks 主菜单 -> 双人 -> 互联网子菜单,停在 NetMenu 页。
+    // 联机子菜单是文本行布局(不是原版木牌按钮),用它做截图/冒烟验收。
+    bool smokeNetMenu = false;
     // --smoke-continue drives menu1 -> menu3 (Continue) and restores the save.
     bool smokeContinue = false;
     bool smokeFlow = false;
@@ -3476,6 +3497,12 @@ int main(int argc, char** argv) {
     int lanDebugMode = 0;
     std::uint16_t lanDebugPort = 24024;
     const char* lanDebugHost = nullptr;
+    // 互联网调试:信令/中继服务器地址(缺省端口 24025)。
+    // 允许 "--net-host SERVER:PORT" 这种写法,因此主机名需要一份自己的存储。
+    const char* lanDebugRelayServer = nullptr;
+    std::string lanDebugRelayServerBuf; // 剥离 ":PORT" 后的主机名
+    std::uint16_t lanDebugRelayPort = 24025;
+    const char* lanDebugRoomCode = nullptr;
     bool smokePet = false;
     std::vector<Pet> petGrants;
     for (int i = 1; i < argc; ++i) {
@@ -3568,6 +3595,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--font") == 0 && i + 1 < argc) { fontPath = argv[++i]; }
         else if (std::strcmp(argv[i], "--resource-pack") == 0 && i + 1 < argc) { packPath = argv[++i]; }
         else if (std::strcmp(argv[i], "--smoke-entry") == 0) { smokeEntry = true; }
+        else if (std::strcmp(argv[i], "--smoke-netmenu") == 0) { smokeNetMenu = true; }
         else if (std::strcmp(argv[i], "--smoke-continue") == 0) { smokeContinue = true; }
         else if (std::strcmp(argv[i], "--smoke-help") == 0 && i + 1 < argc) {
             smokeHelp = std::atoi(argv[++i]);
@@ -3623,7 +3651,41 @@ int main(int argc, char** argv) {
             lanDebugHost = argv[++i];
             lanDebugPort = std::uint16_t(std::atoi(argv[++i]));
         }
-        else { std::fprintf(stderr, "Usage: hero-road [--smoke-frames N] [--smoke-ticks N] [--capture output.bmp] [--record input.txt | --replay input.txt] [--character-sheet sheet.bmp] [--entry-ui dir] [--role-ui dir] [--hud-ui dir] [--skill-effects-dir dir] [--lights-dir dir] [--word-dir dir] [--items-dir dir] [--overboard-dir dir] [--pets-dir dir] [--pet-battle-dir dir] [--pet ID[:LEVEL[:EXP]]] [--smoke-pet] [--smoke-pet-battle] [--smoke-special-pet 1-3] [--smoke-exp N] [--unlock-map 1-13] [--font font.ttf] [--level level.yzlevel] [--background near.bmp] [--smoke-help 1-3 | --smoke-maker] [--lan-host PORT | --lan-client HOST PORT]\n"); return 2; }
+        // 互联网调试:--net-host SERVER:PORT / --net-client SERVER:PORT CODE。
+        // 跳过菜单,直接向信令服务器登记/按房间码加入(用于桌面端联调)。
+        else if (std::strcmp(argv[i], "--net-host") == 0 && i + 1 < argc) {
+            lanDebugMode = 3;
+            // SERVER 或 SERVER:PORT;缺省端口 24025。
+            lanDebugRelayPort = 24025;
+            const std::string spec = argv[++i];
+            const std::size_t colon = spec.rfind(':');
+            if (colon != std::string::npos) {
+                const long port = std::strtol(spec.c_str() + colon + 1, nullptr, 10);
+                if (port < 1 || port > 65535) { std::fprintf(stderr, "Invalid relay port\n"); return 2; }
+                lanDebugRelayPort = std::uint16_t(port);
+                lanDebugRelayServerBuf = spec.substr(0, colon);
+                lanDebugRelayServer = lanDebugRelayServerBuf.c_str();
+            } else {
+                lanDebugRelayServer = argv[i];
+            }
+        }
+        else if (std::strcmp(argv[i], "--net-client") == 0 && i + 2 < argc) {
+            lanDebugMode = 4;
+            lanDebugRelayPort = 24025;
+            const std::string spec = argv[++i];
+            const std::size_t colon = spec.rfind(':');
+            if (colon != std::string::npos) {
+                const long port = std::strtol(spec.c_str() + colon + 1, nullptr, 10);
+                if (port < 1 || port > 65535) { std::fprintf(stderr, "Invalid relay port\n"); return 2; }
+                lanDebugRelayPort = std::uint16_t(port);
+                lanDebugRelayServerBuf = spec.substr(0, colon);
+                lanDebugRelayServer = lanDebugRelayServerBuf.c_str();
+            } else {
+                lanDebugRelayServer = argv[i];
+            }
+            lanDebugRoomCode = argv[++i];
+        }
+        else { std::fprintf(stderr, "Usage: hero-road [--smoke-frames N] [--smoke-ticks N] [--capture output.bmp] [--record input.txt | --replay input.txt] [--character-sheet sheet.bmp] [--entry-ui dir] [--role-ui dir] [--hud-ui dir] [--skill-effects-dir dir] [--lights-dir dir] [--word-dir dir] [--items-dir dir] [--overboard-dir dir] [--pets-dir dir] [--pet-battle-dir dir] [--pet ID[:LEVEL[:EXP]]] [--smoke-pet] [--smoke-pet-battle] [--smoke-special-pet 1-3] [--smoke-exp N] [--unlock-map 1-13] [--font font.ttf] [--level level.yzlevel] [--background near.bmp] [--smoke-help 1-3 | --smoke-maker | --smoke-netmenu] [--lan-host PORT | --lan-client HOST PORT]\n"); return 2; }
     }
     if ((recordPath && replayPath) || (capturePath && !smokeFrames) || (backgroundPath && !levelPath) ||
         (background2Path && !level2Path) ||
@@ -3631,7 +3693,7 @@ int main(int argc, char** argv) {
         (smokeBoss && (!smokeFrames || (!levelPath && !enterLevelPreview) || !campaign)) ||
         (smokeKillBoss && (!smokeFrames || !campaign)) ||
         (enterLevelPreview && (!levelsDirPath || levelPath || backgroundPath)) ||
-        (smokeEntry && (!smokeFrames || !entryUiPath)) ||
+        ((smokeEntry || smokeNetMenu) && (!smokeFrames || !entryUiPath)) ||
         (smokeContinue && (!smokeFrames || !entryUiPath || !rolesPath || !saveBase)) || (smokeFlow && (!smokeFrames || !entryUiPath || !nextLevelPath || !nextBackgroundPath)) ||
         (smokeFlow2 && (!level2Path || !background2Path)) ||
         ((smokeHelp || smokeMaker) && (!smokeFrames || !entryUiPath)) ||
@@ -4064,6 +4126,16 @@ int main(int argc, char** argv) {
     // 时才创建会话并绑定。
     int lanPendingLevel = 0;      // 客机:START_GAME 指定的关卡;主机:待开赛关卡
     LanProfile lanProfileSelf;    // 本端档案(名字/职业/外观),握手时发送
+    // 互联网联机(M4)。信令/中继服务器撮合房间;打洞成功则直连,失败则走中继。
+    // 底层字节仍由 lanTransport(UdpTransport)收发;relayTransport 在其上做
+    // 打洞与中继封装,对 LanHost/LanClient 完全透明。
+    std::unique_ptr<RelayTransport> lanRelay;
+    std::string lanRoomCode;                 // 本端房间码(主机分配/客机输入)
+    std::string lanSignalStatus;             // 信令页状态提示
+    std::uint32_t lanSignalRequestMs = 0;    // 上次发送信令请求的时间(重试用)
+    int lanSignalPhase = 0;                  // 0 空闲,1 等待 ROOM_CREATED,2 等待 PEER_ENDPOINT
+    NetAddress lanSignalServer;              // 服务器端点
+    std::string lanEnteredCode;              // 客机输入的房间码(规范化后)
     // 下列助手在 activateEntry/enterLevel 中调用,但它们的定义位置更靠后
     // (需要用到 enterLevel 等闭包)。用 std::function 前向声明,定义在下面。
     std::function<bool()> ensureLanTransport;
@@ -4073,6 +4145,11 @@ int main(int argc, char** argv) {
     std::function<void()> lanMenuCreateRoom;
     std::function<void()> lanMenuJoinRoom;
     std::function<void()> lanMenuSelectRoom;
+    // 互联网(M4)菜单动作与信令轮询(定义在 LAN 助手块)。
+    std::function<void()> lanMenuNetHostRoom;
+    std::function<void()> lanMenuNetJoinRoom;
+    std::function<void()> lanMenuNetConnect;
+    std::function<void()> lanSignalPoll;
     std::function<void()> lanStopAll;
     EntryOverlay entryOverlay = EntryOverlay::None;
     HelpBrowser helpBrowser;
@@ -4104,7 +4181,10 @@ int main(int argc, char** argv) {
     int roleCursor = 4;
     int mapCursor = 0;
     PadStickNav stickNav;
-    pause.focused = smokeFrames || (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS);
+    // 无头自测(--smoke-frames/--smoke-ticks)不看真实窗口焦点:双进程联调时后开
+    // 的窗口会抢走先开窗口的焦点,导致先启动的一端被自动暂停、根本不跑 tick,
+    // 联机自测永远停在 tick 0。真实游玩时仍按窗口焦点暂停。
+    pause.focused = smokeFrames || smokeTicks || (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS);
     FILE* inputLog = inputLogPath ? std::fopen(inputLogPath, "w") : nullptr;
     if (inputLogPath && !inputLog) { std::perror("input log"); }
     int frameCount = 0, result = 0;
@@ -4118,10 +4198,11 @@ int main(int argc, char** argv) {
         if (entryMenu.page() == EntryPage::Single) { return entryMenu.hasSave() ? 2 : 1; }
         return entryMenu.page() == EntryPage::Two ? 2 : 0;
     };
-    // 局域网页使用独立的文本布局(不是原版按钮贴图),因此这里返回一个安全的
-    // 空按钮集,避免用房间数量去索引原版的固定按钮数组。
+    // 联机子菜单(局域网/互联网)都使用独立的文本布局,不是原版按钮贴图。
+    // 这里命中区(entryButtonCount==0)与绘制(drawLanMenuPage)共用一个判断。
     const auto lanPageActive = [&]() {
-        return entryMenu.page() == EntryPage::LanMenu || entryMenu.page() == EntryPage::LanClient;
+        return entryMenu.page() == EntryPage::LanMenu || entryMenu.page() == EntryPage::LanClient ||
+               entryMenu.page() == EntryPage::NetMenu || entryMenu.page() == EntryPage::NetClient;
     };
     const auto entryButtons = [&]() -> const EntryButton* {
         if (lanPageActive()) { return entryAssets.twoButtons.data(); }
@@ -4268,7 +4349,8 @@ int main(int argc, char** argv) {
         const EntryCommand command = entryMenu.activate();
         audio.play(GameAudio::Select); clock.reset(); input.clear();
         if (command == EntryCommand::OpenSingle || command == EntryCommand::OpenTwo ||
-            command == EntryCommand::OpenLan || command == EntryCommand::Back) { return; }
+            command == EntryCommand::OpenLan || command == EntryCommand::OpenNet ||
+            command == EntryCommand::Back) { return; }
         if (command == EntryCommand::NewGame && pageBefore == EntryPage::Single) { beginRoleSelection(); return; }
         if (command == EntryCommand::Continue && pageBefore == EntryPage::Single) { continueGame(); return; }
         // 双人游戏:新游戏直接用战士 P1(跳过选角),P2 由第二手柄/独立按键驱动。
@@ -4287,6 +4369,16 @@ int main(int argc, char** argv) {
         // 客机:选中某个已发现房间后发起加入。
         if (pageBefore == EntryPage::LanClient && command == EntryCommand::LanStart) {
             if (lanMenuSelectRoom) { lanMenuSelectRoom(); }
+            return;
+        }
+        // 互联网(M4):创建房间(向信令服务器登记)/ 输入房间码加入。
+        if (pageBefore == EntryPage::NetMenu) {
+            if (command == EntryCommand::NetHostRoom) { if (lanMenuNetHostRoom) { lanMenuNetHostRoom(); } }
+            else if (command == EntryCommand::NetJoinRoom) { if (lanMenuNetJoinRoom) { lanMenuNetJoinRoom(); } }
+            return;
+        }
+        if (pageBefore == EntryPage::NetClient && command == EntryCommand::NetConnect) {
+            if (lanMenuNetConnect) { lanMenuNetConnect(); }
             return;
         }
         if (command == EntryCommand::Settings) {
@@ -4482,7 +4574,8 @@ int main(int argc, char** argv) {
     };
     // 主机:进入联机关卡并通知客机。
     const auto lanStartHostLevel = [&](int levelId) {
-        if (lanMode != 1 || !lanHost) { return; }
+        // 局域网主机是 lanMode==1;互联网主机是 lanMode==3(打洞完成后同样进入关卡)。
+        if (!((lanMode == 1 || lanMode == 3) && lanHost)) { return; }
         if (!loadLanLevel(levelId, 0)) { return; }
         lanHost->setLevel(levelId);
         lanHost->sendStartGame(lanProfileSelf, levelId);
@@ -4516,9 +4609,13 @@ int main(int argc, char** argv) {
         lanHost.reset();
         lanClient.reset();
         lanSession.reset();
+        lanRelay.reset();
         lanTransport.close();
         lanMode = 0;
         lanStatus.clear();
+        lanSignalStatus.clear();
+        lanSignalPhase = 0;
+        lanRoomCode.clear();
         lanPendingLevel = 0;
     };
     lanStopAll = [&]() { stopLan(); };
@@ -4564,11 +4661,212 @@ int main(int argc, char** argv) {
             std::printf("lan_join_room=%d\n", room);
         }
     };
+
+    // ---- 互联网联机(M4)----
+    // 复用整套 LAN 编排:唯一区别是传输换成 RelayTransport(打洞直连或服务器中继)。
+    // 因此这里只负责"信令握手 + 打洞完成",之后帧同步逻辑完全不变。
+    // 信令服务器缺省指向 --net-host/--net-client 给出的地址。
+    const auto netServerAddress = [&](NetAddress& out) {
+        if (!lanDebugRelayServer) { return false; }
+        return UdpTransport::parseIpv4(lanDebugRelayServer, lanDebugRelayPort, out);
+    };
+    const auto netSendSignal = [&](SignalMessage type, const std::vector<std::uint8_t>& payload) {
+        std::vector<std::uint8_t> wire;
+        wire.push_back(std::uint8_t(type));
+        wire.insert(wire.end(), payload.begin(), payload.end());
+        lanTransport.send(lanSignalServer, wire);
+        lanSignalRequestMs = SDL_GetTicks();
+    };
+    // 主机:向服务器登记房间。房间码到达后再创建 LanHost 并进关卡。
+    lanMenuNetHostRoom = [&]() {
+        if (!ensureLanTransport() || !netServerAddress(lanSignalServer)) {
+            lanSignalStatus = "relay server not configured (--net-host SERVER:PORT)";
+            notice("NO RELAY SERVER");
+            return;
+        }
+        lanMode = 3; // 3 = 互联网主机
+        lanProfileSelf = makeLanProfile();
+        coopActive = true;
+        lanRelay.reset();
+        lanHost.reset();
+        lanClient.reset();
+        lanSession.reset();
+        lanRoomCode.clear();
+        RoomAnnounce announce;
+        announce.hostName = lanProfileSelf.name;
+        announce.levelId = 1;
+        announce.resourceCrc = lanResourceCrc();
+        announce.playerCount = 1;
+        netSendSignal(SignalMessage::RegisterRoom, encodeRoomAnnounce(announce));
+        lanSignalPhase = 1; // 等待 ROOM_CREATED
+        lanSignalStatus = "registering room...";
+    };
+    // 客机:打开房间码输入页。
+    lanMenuNetJoinRoom = [&]() {
+        if (!ensureLanTransport() || !netServerAddress(lanSignalServer)) {
+            lanSignalStatus = "relay server not configured (--net-client SERVER:PORT)";
+            notice("NO RELAY SERVER");
+            return;
+        }
+        lanMode = 4; // 4 = 互联网客机
+        lanProfileSelf = makeLanProfile();
+        lanRelay.reset();
+        lanHost.reset();
+        lanClient.reset();
+        lanSession.reset();
+        lanSignalPhase = 0;
+        lanSignalStatus = "enter the host room code";
+        // Switch 直接弹系统软键盘输入房间码(与角色名同一套 swkbd);PC/桌面走
+        // SDL_TEXTINPUT 逐键输入,见主循环 NetClient 页的文本输入分支。
+#ifndef __SWITCH__
+        SDL_StartTextInput();
+#else
+        std::string code = lanRoomCode;
+        if (host::promptText("输入房主房间码", code, 10)) {
+            lanRoomCode = code;
+            entryMenu.setRoomCode(lanRoomCode);
+        }
+#endif
+        entryMenu.setRoomCode(lanRoomCode);
+    };
+    // 客机:用输入的房间码向服务器解析房主端点。
+    lanMenuNetConnect = [&]() {
+        std::string code;
+        if (!normalizeRoomCode(lanRoomCode, code)) {
+            lanSignalStatus = "invalid room code (6 letters/digits)";
+            notice("BAD ROOM CODE");
+            return;
+        }
+        lanRoomCode = code;
+        netSendSignal(SignalMessage::ResolveRoom, encodeRoomResolve(RoomResolve{code}));
+        lanSignalPhase = 2; // 等待 PEER_ENDPOINT
+        lanSignalStatus = "resolving room " + code + "...";
+        std::fprintf(stderr, "net_resolve_sent code=%s\n", code.c_str());
+    };
+    // 信令状态机:每帧处理服务器回包;拿到对端端点后开始打洞,打洞结束把
+    // LAN 编排层切到 RelayTransport。
+    const auto netSignalPoll = [&]() {
+        const std::uint32_t now = SDL_GetTicks();
+        // 登记/解析请求 700ms 未回应就重发(信令不可靠)。
+        if ((lanSignalPhase == 1 || lanSignalPhase == 2) && now - lanSignalRequestMs >= 700) {
+            if (lanSignalPhase == 1) {
+                RoomAnnounce announce;
+                announce.hostName = lanProfileSelf.name;
+                announce.levelId = 1;
+                announce.resourceCrc = lanResourceCrc();
+                announce.playerCount = 1;
+                netSendSignal(SignalMessage::RegisterRoom, encodeRoomAnnounce(announce));
+            } else {
+                netSendSignal(SignalMessage::ResolveRoom, encodeRoomResolve(RoomResolve{lanRoomCode}));
+            }
+        }
+        // 打洞开始后 RelayTransport 接管原始 UDP:探测包/中继信封/HRMP 帧全部
+        // 由它内部消费。信令只能在打洞前直接读 socket,否则会把对方的打洞探测
+        // 误当成信令包吞掉,导致永远打不通。
+        if (lanRelay) {
+            lanRelay->poll(now);
+            if (lanSignalPhase == 3 && lanRelay->ready()) {
+                lanSignalPhase = 4;
+                lanSignalStatus = lanRelay->direct() ? "connected (direct)" : "connected (relay)";
+                std::fprintf(stderr, "net_punch_done direct=%d probes=%d\n",
+                            int(lanRelay->direct()), lanRelay->probesSent());
+                if (lanMode == 3 && lanHost) {
+                    // 主机在收到 PEER_ENDPOINT 时已用 *lanRelay 建好 LanHost,
+                    // 这里只需进关卡并下发 START_GAME。
+                    lanStartHostLevel(1);
+                    appScene = AppScene::Play;
+                } else if (lanMode == 4 && lanClient) {
+                    lanClient->setTransport(*lanRelay);
+                    lanClient->join(lanRelay->peerAddress(), now);
+                } else if (lanMode == 4 && !lanClient) {
+                    lanClient = std::make_unique<LanClient>(*lanRelay, lanProfileSelf, lanResourceCrc());
+                    lanClient->open(now);
+                    lanClient->join(lanRelay->peerAddress(), now);
+                }
+            }
+            return;
+        }
+        NetDatagram datagram;
+        while (lanTransport.receive(datagram)) {
+            if (datagram.bytes.empty()) { continue; }
+            const auto type = static_cast<SignalMessage>(datagram.bytes[0]);
+            const std::vector<std::uint8_t> payload(datagram.bytes.begin() + 1, datagram.bytes.end());
+            if (type == SignalMessage::RoomCreated) {
+                RoomCreatedInfo info;
+                if (!decodeRoomCreated(payload, info)) { continue; }
+                lanRoomCode = info.code;
+                entryMenu.setRoomCode(info.code);
+                lanSignalPhase = 0;
+                lanSignalStatus = "room code " + info.code + " (share with your friend)";
+                std::fprintf(stderr, "net_room_created code=%s\n", info.code.c_str());
+                // 注意:这里不创建 LanHost。主机在收到 PEER_ENDPOINT 后才会创建,
+                // 且必须让它直接绑定 RelayTransport(见下),否则引用换绑无效会导致
+                // 主机永远收不到客机输入。
+            } else if (type == SignalMessage::PeerEndpoint) {
+                PeerEndpointInfo info;
+                if (!decodePeerEndpoint(payload, info)) { continue; }
+                if (lanRelay) { continue; } // 重复端点通知
+                NetAddress serverAddr{};
+                if (!netServerAddress(serverAddr)) { continue; }
+                // 双方用不同 nonce 发起打洞,避免把对方探测误认成自己的。
+                const std::uint32_t nonce = info.token ^ (lanMode == 3 ? 0xA5A5A5A5u : 0x5A5A5A5Au);
+                lanRelay = std::make_unique<RelayTransport>(
+                    lanTransport, serverAddr, info.code,
+                    lanMode == 3 ? RoomRole::Host : RoomRole::Client, info.token,
+                    info.peer, nonce, now);
+                // 关键:主机也像客机一样,等打洞完成后再创建 LanHost 并直接绑定
+                // RelayTransport。若在 room_created 阶段就先建了绑定原始 UDP 的
+                // LanHost,之后再试图 setTransport 换绑是无效的(transport_ 是
+                // 引用成员,无法重新绑定),主机就会一直读空 socket 而同桌机永远
+                // 收不到输入。
+                if (lanMode == 3) {
+                    lanHost.reset();
+                    lanHost = std::make_unique<LanHost>(*lanRelay, lanProfileSelf, 1, lanResourceCrc());
+                    lanHost->open(now);
+                }
+                lanSignalPhase = 3; // 打洞中
+                lanSignalStatus = "punching through NAT...";
+                std::fprintf(stderr, "net_peer_endpoint role=%u port=%u\n",
+                            unsigned(lanMode == 3 ? 0 : 1), unsigned(info.peer.port));
+            } else if (type == SignalMessage::SignalError || type == SignalMessage::RoomClosed) {
+                SignalErrorInfo info;
+                if (!decodeSignalError(payload, info)) { continue; }
+                lanSignalPhase = 0;
+                lanSignalStatus = info.error == SignalErrorCode::RoomFull ? "room is full" :
+                                  info.error == SignalErrorCode::UnknownRoom ? "room not found" :
+                                  "connection refused";
+                std::fprintf(stderr, "net_signal_error code=%d\n", int(info.error));
+            }
+        }
+    };
+    lanSignalPoll = netSignalPoll;
+
     // 每帧 LAN 处理:握手轮询、收发输入、推进会话。客机收到 START_GAME 后
     // 在此载入关卡并绑定会话。返回 true 表示会话已就绪(主循环用 LAN 仿真)。
     lanPollAndSync = [&]() {
         if (lanMode == 0) { return false; }
         const std::uint32_t now = SDL_GetTicks();
+        // 互联网(M4):先跑信令握手与打洞,完成后 lanRelay 接管。
+        if (lanMode == 3 || lanMode == 4) {
+            if (lanSignalPoll) { lanSignalPoll(); }
+            // 打洞完成前绝不轮询编排层:若在打洞中调用 poll,编排层会先于
+            // RelayTransport 把对方的打洞探测包从 socket 取走,导致永久打不通。
+            if (lanRelay && lanRelay->ready()) {
+                if (lanMode == 3 && lanHost) { lanHost->poll(now); }
+                else if (lanMode == 4 && lanClient) {
+                    lanClient->poll(now);
+                    if (lanClient->started() && !lanSession) {
+                        const int level = lanClient->handshake().start.levelId;
+                        if (level > 0) {
+                            coopActive = true;
+                            appScene = AppScene::Play;
+                            loadLanLevel(level, 1);
+                        }
+                    }
+                }
+            }
+            return lanSession != nullptr;
+        }
         if (lanMode == 1 && lanHost) {
             lanHost->poll(now);
         } else if (lanMode == 2 && lanClient) {
@@ -4772,6 +5070,26 @@ int main(int argc, char** argv) {
         } else {
             std::fprintf(stderr, "lan-client: invalid host %s\n", lanDebugHost ? lanDebugHost : "(null)");
         }
+    } else if (lanDebugMode == 3) {
+        // 互联网主机调试:登记房间;房间码与打洞由 netSignalPoll 推进。
+        const std::uint16_t savedPort = lanDebugPort;
+        lanDebugPort = 0;
+        ensureLanTransport();
+        lanDebugPort = savedPort;
+        if (lanMenuNetHostRoom) { lanMenuNetHostRoom(); }
+        std::fprintf(stderr, "net_debug_host bind=%u server=%s:%u\n", unsigned(lanTransport.localAddress().port),
+                    lanDebugRelayServer ? lanDebugRelayServer : "(null)", unsigned(lanDebugRelayPort));
+    } else if (lanDebugMode == 4) {
+        // 互联网客机调试:房间码由 --net-client 的第二个参数给出。
+        const std::uint16_t savedPort = lanDebugPort;
+        lanDebugPort = 0;
+        ensureLanTransport();
+        lanDebugPort = savedPort;
+        if (lanMenuNetJoinRoom) { lanMenuNetJoinRoom(); }
+        if (lanDebugRoomCode) { lanRoomCode = lanDebugRoomCode; if (lanMenuNetConnect) { lanMenuNetConnect(); } }
+        std::fprintf(stderr, "net_debug_client bind=%u server=%s:%u code=%s\n", unsigned(lanTransport.localAddress().port),
+                    lanDebugRelayServer ? lanDebugRelayServer : "(null)", unsigned(lanDebugRelayPort),
+                    lanDebugRoomCode ? lanDebugRoomCode : "(none)");
     }
 
 #ifndef __SWITCH__
@@ -5416,10 +5734,16 @@ int main(int argc, char** argv) {
         }
         if ((appScene == AppScene::Entry) && entryOverlay == EntryOverlay::None) {
             if (lanPageActive()) {
-                // 局域网页的文本行命中区与 drawLanMenuPage 的布局一致。
+                // 联机页的文本行命中区与 drawLanMenuPage 的布局一致。
                 int row = -1;
-                if (entryMenu.page() == EntryPage::LanMenu) {
-                    if (x >= 340 && x < 880 && y >= 246) { row = int((y - 252) / 40); if (row >= 0 && row < 3) { entryMenu.setSelection(row); entryPressed = true; entryPressedIndex = row; } }
+                if (entryMenu.page() == EntryPage::LanMenu || entryMenu.page() == EntryPage::NetMenu ||
+                    entryMenu.page() == EntryPage::NetClient) {
+                    // 主机/互联网页与互联网加入页都是最左边一列行(行距 40px)。
+                    if (x >= 340 && x < 880 && y >= 246) {
+                        row = int((y - 252) / 40);
+                        const int count = entryMenu.itemCount();
+                        if (row >= 0 && row < count) { entryMenu.setSelection(row); entryPressed = true; entryPressedIndex = row; }
+                    }
                 } else {
                     const int rooms = entryMenu.lanRoomCount();
                     if (x >= 340 && x < 880 && y >= 246 && y < 252 + rooms * 32) {
@@ -5536,6 +5860,21 @@ int main(int argc, char** argv) {
             SDL_Event simulated{}; simulated.type = SDL_KEYDOWN; simulated.key.keysym.scancode = SDL_SCANCODE_RETURN;
             SDL_PushEvent(&simulated);
         }
+        // 主菜单 -> 第 1 行(双人) -> 双人页第 2 行(互联网) -> Enter,停在 NetMenu。
+        if (smokeNetMenu && (appScene == AppScene::Entry) && entryOverlay == EntryOverlay::None) {
+            SDL_Scancode key = SDL_SCANCODE_UNKNOWN;
+            if (frameCount == 1) { key = SDL_SCANCODE_DOWN; }        // 主菜单 0 -> 1(双人)
+            else if (frameCount == 3) { key = SDL_SCANCODE_RETURN; } // 进入双人子菜单
+            else if (frameCount == 6) { key = SDL_SCANCODE_DOWN; }   // 第 1 行:局域网
+            else if (frameCount == 8) { key = SDL_SCANCODE_DOWN; }   // 第 2 行:互联网
+            else if (frameCount == 10) { key = SDL_SCANCODE_RETURN; } // 进入互联网模式页
+            else if (frameCount == 13 && entryMenu.page() == EntryPage::NetMenu) { key = SDL_SCANCODE_DOWN; }
+            else if (frameCount == 15) { key = SDL_SCANCODE_RETURN; } // 进入房间码输入页
+            if (key != SDL_SCANCODE_UNKNOWN) {
+                SDL_Event simulated{}; simulated.type = SDL_KEYDOWN; simulated.key.keysym.scancode = key;
+                SDL_PushEvent(&simulated);
+            }
+        }
         if (smokeContinue && appScene == AppScene::Entry && entryOverlay == EntryOverlay::None) {
             SDL_Scancode key = SDL_SCANCODE_UNKNOWN;
             if (frameCount == 1) { key = SDL_SCANCODE_RETURN; }
@@ -5598,7 +5937,7 @@ int main(int argc, char** argv) {
                 SDL_GameControllerClose(controller); controller = nullptr; input.clear();
                 pause.manual = true; clock.reset(); timingReset = true; openController();
             }
-            if (event.type == SDL_WINDOWEVENT && !smokeFrames &&
+            if (event.type == SDL_WINDOWEVENT && !smokeFrames && !smokeTicks &&
                 (event.window.event == SDL_WINDOWEVENT_FOCUS_LOST || event.window.event == SDL_WINDOWEVENT_FOCUS_GAINED)) {
                 pause.focused = event.window.event == SDL_WINDOWEVENT_FOCUS_GAINED;
 #ifndef __SWITCH__
@@ -5648,6 +5987,13 @@ int main(int argc, char** argv) {
                 if (utf8NameUnits(candidate) <= 14) { roleName = candidate; }
                 continue;
             }
+            // 互联网加入页:用 IME/SDL 文本输入直接累积房间码(允许小写与分隔符,
+            // 连接时统一归一化)。房间码只需 6 位字母数字,加 2 位余量。
+            if (event.type == SDL_TEXTINPUT && entryMenu.page() == EntryPage::NetClient && !pause.paused()) {
+                std::string candidate = lanRoomCode + event.text.text;
+                if (candidate.size() <= 10) { lanRoomCode = candidate; entryMenu.setRoomCode(lanRoomCode); }
+                continue;
+            }
             if (event.type == SDL_KEYDOWN && !event.key.repeat) {
                 if (!smokeFrames) { gamepadMode = false; }
                 const auto key = event.key.keysym.scancode == SDL_SCANCODE_UNKNOWN ?
@@ -5690,6 +6036,9 @@ int main(int argc, char** argv) {
                 if ((appScene == AppScene::Entry) && !pause.paused()) {
                     if (key == SDL_SCANCODE_UP || key == SDL_SCANCODE_W) { entryMenu.move(-1); entryPressed = false; }
                     else if (key == SDL_SCANCODE_DOWN || key == SDL_SCANCODE_S) { entryMenu.move(1); entryPressed = false; }
+                    else if (key == SDL_SCANCODE_BACKSPACE && entryMenu.page() == EntryPage::NetClient && !lanRoomCode.empty()) {
+                        lanRoomCode.pop_back(); entryMenu.setRoomCode(lanRoomCode);
+                    }
                     else if (key == SDL_SCANCODE_RETURN || key == SDL_SCANCODE_SPACE) { activateEntry(); timingReset = true; }
                     else if (key == SDL_SCANCODE_ESCAPE) { if (!entryMenu.back()) { running = false; } }
                     continue;
@@ -6015,9 +6364,11 @@ int main(int argc, char** argv) {
                     } else if (lanSession && lanMode != 0 && battle.sourceScene()) {
                         // 联机:本帧输入交给 LAN 编排层(打戳并广播),随后只由会话
                         // 按双方输入到齐的 tick 推进仿真。两端跑同一条确定性时间线。
-                        if (lanMode == 1 && lanHost) {
+                        // 互联网模式(3/4)的 LanHost/LanClient 已经切到 RelayTransport,
+                        // 输入输入走与局域网完全相同的一条路径。
+                        if ((lanMode == 1 || lanMode == 3) && lanHost) {
                             lanHost->publishInput(frame);
-                        } else if (lanMode == 2 && lanClient) {
+                        } else if ((lanMode == 2 || lanMode == 4) && lanClient) {
                             lanClient->publishInput(frame);
                         }
                         lanSession->advance(4);
@@ -6181,7 +6532,7 @@ int main(int argc, char** argv) {
                 drawHelpOverlay(renderer, entryAssets, helpBrowser, uiFont, gamepadMode);
             } else if (entryOverlay == EntryOverlay::Maker) {
                 drawMakerOverlay(renderer, entryAssets, uiFont, gamepadMode);
-            } else if (entryMenu.page() == EntryPage::LanMenu || entryMenu.page() == EntryPage::LanClient) {
+            } else if (lanPageActive()) {
                 const auto& rooms = lanClient ? lanClient->rooms() : emptyLanRooms;
                 drawLanMenuPage(renderer, entryAssets, 1, entryMenu, rooms, lanStatus.c_str(), uiFont, gamepadMode);
             } else {
@@ -6245,9 +6596,35 @@ int main(int argc, char** argv) {
         if (smokeFrames && frameCount >= smokeFrames) { running = false; }
         // --smoke-ticks:两端跑够同样多的仿真 tick 再收尾,便于逐 tick 对比哈希。
         if (smokeTicks && lanSession && int(lanSession->nextTick()) >= smokeTicks) { running = false; }
-        // 自动驾驶兜底:联机无头自测若因对端缺席而停滞,最多再跑 15 秒即收尾,
-        // 让 CI/脚本拿到当前 tick 与哈希,而不是无限挂起。
-        if (smokeTicks && !smokeFrames && frameCount >= 3600) { running = false; }
+        // 自动驾驶兜底:联机无头自测若停留在"等对端加入/解析房间码"阶段
+        // (会话未建立),不再无限挂起,给 CI/脚本 40 秒后按当前状态收尾。
+        static std::uint32_t stallFrames = 0;
+        if (smokeTicks && (lanMode != 0) && !lanSession) {
+            ++stallFrames;
+            if (frameCount >= 3600 && stallFrames >= 2400) { running = false; }  // 协商阶段最多 40 秒
+        } else {
+            stallFrames = 0;
+        }
+        // 会话已建立但仿真长时间不推进(帧同步僵局):同样兜底退出,否则无头自测
+        // 会永久挂起,脚本/CI 无从判断失败。10 秒没有任何新 tick 即视为死锁。
+        static std::uint32_t stalledTick = 0;
+        static std::uint32_t stalledFrames = 0;
+        if (smokeTicks && lanSession) {
+            const std::uint32_t tick = lanSession->nextTick();
+            if (tick == stalledTick) {
+                ++stalledFrames;
+                if (stalledFrames >= 2400) {
+                    std::fprintf(stderr, "lan_deadlock tick=%u after %u frames\n", unsigned(tick),
+                                 unsigned(stalledFrames));
+                    running = false;
+                }
+            } else {
+                stalledTick = tick;
+                stalledFrames = 0;
+            }
+        } else {
+            stalledFrames = 0;
+        }
         if (!smokeFrames) { SDL_Delay(1); }
     }
     report(samples);
@@ -6261,6 +6638,34 @@ int main(int argc, char** argv) {
                     stats.hashMismatchesResynced, stats.resyncsFailed);
     }
     std::printf("map_array_count=%zu map_level2=%d\n", unlockedMaps.size(), int(hasMapId(unlockedMaps, 2)));
+    // 联调诊断(HR_NETDIAG=1):把编排层/中继层的收发计数打到 stderr,用于区分
+    // "包根本没到"与"包到了但会话没推进"两类僵局。默认关闭。
+    if (const char* diag = std::getenv("HR_NETDIAG")) {
+        if (*diag && *diag != '0') {
+            std::fprintf(stderr, "net_diag mode=%d host=%d client=%d relay=%d phase=%d paused=%d manual=%d focused=%d fg=%d\n",
+                         lanMode, lanHost ? 1 : 0, lanClient ? 1 : 0, lanRelay ? 1 : 0, lanSignalPhase,
+                         int(pause.paused()), int(pause.manual), int(pause.focused), int(pause.foreground));
+            if (lanHost) {
+                std::fprintf(stderr, "net_diag_host joined=%d started=%d peerArrived=%d pub=%u sent=%u\n",
+                             int(lanHost->clientJoined()), int(lanHost->started()),
+                             int(lanHost->peerBundleArrived()), lanHost->publishCount(),
+                             lanHost->bundlesSent());
+            }
+            if (lanClient) {
+                std::fprintf(stderr, "net_diag_client started=%d ack=%d bundles=%u snaps=%u\n",
+                             int(lanClient->started()), int(lanClient->ackReceived()),
+                             lanClient->bundlesReceived(), lanClient->snapshotsAdopted());
+            }
+            if (lanRelay) {
+                std::fprintf(stderr, "net_diag_relay direct=%d ready=%d probes=%d "
+                                     "sent[r=%u d=%u] recv[r=%u d=%u] own=%u\n",
+                             int(lanRelay->direct()), int(lanRelay->ready()), lanRelay->probesSent(),
+                             lanRelay->relayedSent(), lanRelay->directSent(),
+                             lanRelay->relayedReceived(), lanRelay->directReceived(),
+                             lanRelay->filteredOwn());
+            }
+        }
+    }
     if (battle.sourceScene()) {
         std::printf("scene_items=%zu\n", battle.sourceScene()->items().size());
         if (!battle.sourceScene()->items().empty()) {
@@ -6268,7 +6673,7 @@ int main(int argc, char** argv) {
             std::printf("first_item kind=%d id=%d x=%d y=%d site=%d\n", int(item.kind), item.id, item.x, item.y, int(item.site));
         }
     }
-    if (smokeEntry || smokeFlow) {
+    if (smokeEntry || smokeFlow || smokeNetMenu) {
         std::printf("entry_visible=%d entry_page=%s entry_selection=%d role_visible=%d scene=%d\n",
                     int((appScene == AppScene::Entry)), entryMenu.pageName(), entryMenu.selection(), int((appScene == AppScene::RoleSelect)),
                     battle.sourceScene() ? battle.sourceScene()->level().id() : -1);

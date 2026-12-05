@@ -295,11 +295,24 @@ int main(int argc, char** argv) {
     check(menu.activate() == EntryCommand::Back && menu.page() == EntryPage::LanMenu,
           "empty room list back returns to the network submenu");
     menu.setSelection(2);
-    check(menu.activate() == EntryCommand::Back && menu.page() == EntryPage::Main,
-          "LAN back returns to the main menu");
-    menu.setSelection(1);
-    check(menu.activate() == EntryCommand::OpenTwo, "re-open two player for the remaining checks");
+    check(menu.activate() == EntryCommand::Back && menu.page() == EntryPage::Two,
+          "LAN back returns to the two-player submenu");
+    // 双人子菜单第 2 行:互联网联机(M4);第 3 行返回。
     menu.setSelection(2);
+    check(menu.activate() == EntryCommand::OpenNet && menu.page() == EntryPage::NetMenu,
+          "two player internet entry opens the online submenu");
+    check(menu.activate() == EntryCommand::NetHostRoom && menu.page() == EntryPage::NetMenu,
+          "internet create room is reported");
+    menu.setSelection(1);
+    check(menu.activate() == EntryCommand::NetJoinRoom && menu.page() == EntryPage::NetClient,
+          "internet join opens the room-code page");
+    check(menu.activate() == EntryCommand::NetConnect && menu.page() == EntryPage::NetClient,
+          "entering a room code is reported as connect");
+    check(menu.back() && menu.page() == EntryPage::NetMenu, "back from the room-code page returns to the online submenu");
+    menu.setSelection(2);
+    check(menu.activate() == EntryCommand::Back && menu.page() == EntryPage::Two,
+          "internet back returns to the two-player submenu");
+    menu.setSelection(3);
     check(menu.activate() == EntryCommand::Back && menu.page() == EntryPage::Main, "two player back returns to the main menu");
     menu.setSelection(2);
     check(menu.activate() == EntryCommand::Settings, "key settings is reported as a separate action");

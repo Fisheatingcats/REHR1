@@ -163,9 +163,9 @@
 
 ## 7. 推荐落地里程碑
 
-> 进度（2026-12）：M1、M2、M3 已完成并在 PC 双进程无头实测中验证（6000 帧两端同 tick、同 `coopStateHash`、零重同步）；Switch 端已随全量构建打包进 NSP，待真机双机实测。M4 尚未开始。
+> 进度（2026-12）：M1、M2、M3、M4 均已完成。PC 双进程无头实测（6000 tick 两端同 tick、同 `coopStateHash`、零重同步）覆盖局域网与互联网两条路径；互联网模式含房间码撮合、NAT 打洞直连与服务器中继降级。Switch 端已随全量构建打包进 NSP，待真机双机实测。
 
 1. **M1 — 多主角核心与本地双人**：改造 `SourceScene` 支持 `players_[2]`，保持单人 `stateHash()` 回归不变；接入 `EntryPage::Two -> 本地双人` 与双设备输入分配。
 2. **M2 — 传输层抽象与环回压测**：实现 `INetTransport`（`LoopbackTransport` + `UdpTransport`），在 CTest 中注入 10% 丢包 / 80ms 抖动测试 `INPUT_BUNDLE` 与 `SCENE_SNAPSHOT` 恢复。
 3. **M3 — 局域网联机**：打通 UDP 24024 房间广播发现、Switch `bsd:u` 组网及 PC↔Switch 跨端同局域网游玩。
-4. **M4 — 互联网房间码与中继服务**：部署轻量 Go/Rust 房间撮合 + UDP Relay 服务，联调 NAT 穿透与掉线自动降级中继。
+4. **M4 — 互联网房间码与中继服务**：`game/net_rooms`（房间码 + 信令编解码）、`game/net_relay`（`RelayPunch` NAT 打洞 + `RelayTransport` 直连/中继双路径）、`game/net_relay_server`（`RelayServerCore` 房间撮合与按角色转发）、`tools/relay_server.cpp`（独立中继服务器）。已实测：PC 双进程经 `relay_server` 撮合，先并发 UDP 打洞直连；对称 NAT 打洞超时则自动降级服务器中继，两条路径均收敛到同一哈希。上线部署：在公网主机运行 `relay_server --port 24025` 即可，Switch 端通过 `--net-host SERVER` / `--net-client SERVER CODE` 接入。
