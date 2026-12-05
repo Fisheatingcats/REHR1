@@ -13,7 +13,21 @@ import tempfile
 ROOT = Path(__file__).resolve().parent
 WSL_ROOT = ROOT.parents[1]
 TOOLCHAIN = Path(os.environ.get("SWITCH_TOOLCHAIN", WSL_ROOT / "toolchains/switch"))
-SDK = Path(os.environ.get("DEVKITPRO", TOOLCHAIN / "sdk/opt/devkitpro"))
+def _resolve_sdk() -> Path:
+    """解析 devkitPro SDK 路径。
+
+    优先使用随项目提供的工具链;仅当环境变量 DEVKITPRO 指向一个**确实带
+    portlibs/SDL2** 的安装时才采用它。WSL 的登录 shell 常预设
+    DEVKITPRO=/opt/devkitpro(不含 portlibs),若直接采信会在编译 SDL2 相关源
+    文件时报 "SDL.h: No such file or directory"。
+    """
+    candidate = Path(os.environ.get("DEVKITPRO", TOOLCHAIN / "sdk/opt/devkitpro"))
+    if (candidate / "portlibs/switch/include/SDL2/SDL.h").is_file():
+        return candidate
+    return TOOLCHAIN / "sdk/opt/devkitpro"
+
+
+SDK = _resolve_sdk()
 HACBREWPACK = Path(os.environ.get("HACBREWPACK", TOOLCHAIN / "hacbrewpack/hacbrewpack"))
 KEYS = Path(os.environ.get("SWITCH_KEYS", WSL_ROOT / ".switch/prod.keys"))
 

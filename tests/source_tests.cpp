@@ -1253,6 +1253,67 @@ int main(int argc, char** argv) {
     mana.tick({});
     require(mana.hero().mp == mana.maxMp(), "mpb restores 100 mp clamped to the class maximum");
 
+    // 双人:P1/P2 各自的背包与装备栏独立。P2 捡到的装备只进 inventory(1),
+    // P2 换装只改 hero2_ 的攻击力,P1 的背包/属性不受影响。
+    {
+        SourceScene coop(level, true);
+        coop.setCoop(true);
+        const int p1Att = coop.hero().pAtt;
+        const int p2Att = coop.hero2().pAtt;
+        require(coop.equipment(0).size() == 2 && coop.equipment(1).size() == 2,
+                "both heroes start with their own weapon and dress");
+        require(coop.inventory(0).empty() && coop.inventory(1).empty(),
+                "both bags start empty in co-op");
+        // 单人调用签名(无 owner)依然落在 P1 的背包上。
+        require(coop.addToInventory(Equipment{103, 0, {}}), "P1 bag accepts a drop");
+        require(coop.addToInventory(Equipment{203, 0, {}}, 1), "P2 bag accepts a drop");
+        require(coop.inventory(0).size() == 1 && coop.inventory(1).size() == 1,
+                "drops land in the picking hero's bag only");
+        require(coop.inventory(0)[0].id == 103 && coop.inventory(1)[0].id == 203,
+                "each bag keeps its own item id");
+        require(coop.equipInventory(0, 1), "P2 can equip from its own bag");
+        require(coop.hero2().pAtt > p2Att, "P2 equipping a stronger weapon raises its attack");
+        require(coop.hero().pAtt == p1Att, "P2 equipping never changes P1 attack");
+        require(coop.equipment(0).size() == 2 && coop.equipment(1).size() == 2,
+                "equip swaps within the same hero's slots");
+        require(!coop.inventory(1).empty() && coop.inventory(1).back().id == 101,
+                "the replaced weapon returns to P2's bag");
+        require(coop.inventory(0).size() == 1 && coop.inventory(0)[0].id == 103,
+                "P1's bag is untouched by P2's equip");
+        // 快照往返保留 P2 的装备栏,并重算 P2 的攻击力。
+        std::vector<std::uint8_t> snap;
+        coop.captureSnapshot(snap);
+        SourceScene mirror(level, true);
+        mirror.setCoop(true);
+        require(mirror.applySnapshot(snap), "co-op snapshot applies with P2 gear");
+        require(mirror.hero2().pAtt == coop.hero2().pAtt, "snapshot restores P2 attack from gear");
+        require(mirror.inventory(1).size() == coop.inventory(1).size() &&
+                mirror.inventory(1).back().id == coop.inventory(1).back().id,
+                "snapshot restores P2 bag contents");
+        // 经验归属(反编译 leftExp/curTar):谁击杀谁得,不共享。经验道具也只给
+        // 拾取的那位主角。
+        {
+            SourceScene exp(level, true);
+            exp.setCoop(true);
+            for (int i = 0; i < 40; ++i) { exp.tick({}); }
+            const int p1Exp0 = exp.growth().experience(), p2Exp0 = exp.growth2().experience();
+            require(exp.growth2().level() == 1, "P2 starts at level 1 so a 500 exp item is measurable");
+            // 在 P2 脚边放一颗 expb:只有 P2 够得到(P1 在 30px 外)。
+            const int hx2 = exp.hero2().body.box.x + exp.hero2().body.box.w / 2;
+            const int hy2 = exp.hero2().body.box.y + exp.hero2().body.box.h;
+            const int hx1 = exp.hero().body.box.x + exp.hero().body.box.w / 2;
+            require(std::abs(hx1 - hx2) > 30, "P1 is out of pickup range beside P2 for the item test");
+            exp.spawnPreviewItem(SourceItemKind::ExpBig, 0, hx2, hy2); // 与 P2 同水平高度(两者地面 y 一致)
+            // 纯经验测试:排除升级奖励/道具影响,先记下 tick 前后差值即可。
+            exp.tickCoop(PlayerInputs{});
+            require(exp.growth2().level() == 4 && exp.growth().level() == 1,
+                    "an exp item only levels up the hero who picks it up");
+            require(exp.growth2().experience() == p2Exp0 + 500 - 50 - 100 - 200 &&
+                    exp.growth().experience() == p1Exp0,
+                    "an exp item grants experience only to the hero who picks it up");
+        }
+    }
+
     // Pet rows: SprtieXml display stats, petrole battle stats, family keys and
     // the specialLevel/petEvolve transition at level 10.
     require(petFamily(10101) == 1 && petFamily(10201) == 2 && petFamily(10303) == 3,

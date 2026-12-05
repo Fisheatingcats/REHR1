@@ -1350,6 +1350,9 @@ struct BagState {
     bool open = false;
     int mode = 0; // 0 knapsack, 1 weapon enhancement
     int cursor = 0, tab = 0;
+    // 双人:当前查看/操作谁的背包(0=P1,1=P2)。背包内容与装备栏完全独立,
+    // 单人时恒为 0。
+    int owner = 0;
     bool luck = false, wish = false, protect = false;
     std::string notice;
     int noticeTicks = 0;
@@ -1551,10 +1554,26 @@ void drawLanMenuPage(SDL_Renderer* renderer, const EntryAssets& entry, int artIn
     };
     drawText(menu.page() == EntryPage::LanMenu ? "LOCAL NETWORK"
              : menu.page() == EntryPage::NetMenu ? "INTERNET"
-             : menu.page() == EntryPage::NetClient ? "JOIN ROOM" : "LAN ROOMS",
+             : menu.page() == EntryPage::NetClient ? "JOIN ROOM"
+             : menu.page() == EntryPage::LanRoom ? "WAITING FOR PLAYER" : "LAN ROOMS",
              350, 214, gold, 18);
     int rowY = 252;
-    if (menu.page() == EntryPage::LanMenu || menu.page() == EntryPage::NetMenu) {
+    if (menu.page() == EntryPage::LanRoom) {
+        // 房间等待页:显示房间信息 + 一行"取消"。整页没有其他可操作项,
+        // 连接建立后应用层会把页面切走并进关卡。
+        drawText(menu.roomInternet() ? "share your room code with a friend"
+                                     : "room open on the local network",
+                 366, rowY, SDL_Color{190, 204, 220, 255}, 14);
+        if (!menu.roomCode().empty()) {
+            const std::string codeLine = std::string("ROOM CODE  ") + menu.roomCode();
+            drawText(codeLine.c_str(), 366, rowY + 34, gold, 22);
+        }
+        drawText("waiting for the other player to join...", 366, rowY + 82,
+                 SDL_Color{150, 200, 160, 255}, 14);
+        const bool sel = menu.selection() == 0;
+        drawText("CANCEL", 366, rowY + 128, sel ? white : SDL_Color{170, 186, 204, 255}, 16);
+        if (sel) { drawText(">", 348, rowY + 128, gold, 16); }
+    } else if (menu.page() == EntryPage::LanMenu || menu.page() == EntryPage::NetMenu) {
         // 主机页:创建/加入/返回。局域网待客中显示"等客机加入";互联网主机要
         // 等服务器分配房间码后分享给客机。第 0 行使鼠标/触屏"创建"也可用。
         const char* labels[3] = {"CREATE ROOM (HOST)", "JOIN ROOM (CLIENT)", "BACK"};
@@ -2273,6 +2292,52 @@ void draw(SDL_Renderer* renderer, const CharacterFrames& characterFrames, const 
                 hudFont.draw(renderer, expText, kPetBoardX + kPetExpTextX, kPetBoardY + kPetExpTextY, petText, 10);
             }
         }
+        // 双人:P2 的顶部状态面板。复用 P1 的 stateBoard 底图,画在右侧
+        // (boardX=645),显示 P2 的 HP/等级/经验。P2 是纯战士(无 MP/技能条),
+        // 职业徽章固定显示战士。
+        if (source && source->coop() && source->hero2().body.hp > 0) {
+            const SourceScene* coopScene = source;
+            const SourceActor& p2 = coopScene->hero2();
+            const HeroGrowth& g2 = coopScene->growth2();
+            const int p2X = 645, p2Y = 10;
+            const SDL_Rect p2Board{p2X, p2Y, 305, 100};
+            SDL_RenderCopy(renderer, hud.stateBoard, nullptr, &p2Board);
+            // P2 的职业徽章:战士(索引 0)。
+            SDL_Texture* p2Badge = hud.careerBadges[0];
+            if (p2Badge) {
+                const SDL_Rect badge{p2X + 4, p2Y + 51, 37, 33};
+                SDL_RenderCopy(renderer, p2Badge, nullptr, &badge);
+            }
+            const int p2MaxHp = std::max(1, g2.maxHp());
+            const auto p2Bar = [&](int index, int value, int maximum, int y) {
+                const double ratio = std::clamp(double(value) / double(std::max(1, maximum)), 0.0, 1.0);
+                const int width = std::max(0, int(125.0 * ratio));
+                if (width > 0) {
+                    const SDL_Rect target{p2X + 84, p2Y + y, width, index == 2 ? 8 : 12};
+                    SDL_RenderCopy(renderer, hud.bars[index], nullptr, &target);
+                }
+            };
+            p2Bar(0, p2.body.hp, p2MaxHp, 18);
+            p2Bar(2, g2.experience(), std::max(1, g2.experienceNeeded()), 51);
+            const SDL_Rect p2Label{p2X + 80, p2Y + 14, 40, 50};
+            SDL_RenderCopy(renderer, hud.labels, nullptr, &p2Label);
+            if (hudFont.ready()) {
+                char p2Hp[32], p2Exp[32], p2Level[16];
+                std::snprintf(p2Hp, sizeof(p2Hp), "%d/%d", p2.body.hp, p2MaxHp);
+                std::snprintf(p2Exp, sizeof(p2Exp), "%d/%d", g2.experience(),
+                              std::max(1, g2.experienceNeeded()));
+                std::snprintf(p2Level, sizeof(p2Level), "%d", g2.level());
+                const int w1 = hudFont.textWidth(p2Hp, 11);
+                hudFont.draw(renderer, p2Hp, p2X + 147 - w1 / 2 + 1, p2Y + 18, {18, 14, 10, 210}, 11);
+                hudFont.draw(renderer, p2Hp, p2X + 147 - w1 / 2, p2Y + 17, white, 11);
+                const int w2 = hudFont.textWidth(p2Exp, 10);
+                hudFont.draw(renderer, p2Exp, p2X + 147 - w2 / 2 + 1, p2Y + 51, {18, 14, 10, 210}, 10);
+                hudFont.draw(renderer, p2Exp, p2X + 147 - w2 / 2, p2Y + 50, white, 10);
+                const int w3 = hudFont.textWidth(p2Level, 13);
+                hudFont.draw(renderer, p2Level, p2X + 38 - w3 / 2 + 1, p2Y + 72, {18, 14, 10, 210}, 13);
+                hudFont.draw(renderer, p2Level, p2X + 38 - w3 / 2, p2Y + 71, white, 13);
+            }
+        }
     } else {
         fill(renderer, {0, 0, 960, 108}, {13,22,34,255});
         text(renderer, 28, 20, "YONGZHE NATIVE", 3, white);
@@ -2406,7 +2471,11 @@ const char* materialName(int id) {
 void drawBag(SDL_Renderer* renderer, const BagAssets& assets, const BagState& bag,
              const SourceScene& scene, const Font& font, bool gamepadMode) {
     if (!assets.ready) { return; }
-    const auto& inventory = scene.inventory();
+    // 双人:背包页按 bag.owner 显示 P1/P2 各自的背包与装备栏。
+    const int bagOwner = bag.owner == 1 && scene.coop() ? 1 : 0;
+    const auto& inventory = scene.inventory(bagOwner);
+    const HeroGrowth& bagGrowth = bagOwner == 1 ? scene.growth2() : scene.growth();
+    const SourceActor& bagActor = bagOwner == 1 ? scene.hero2() : scene.hero();
     const auto blit = [&](SDL_Texture* texture, int x, int y, int w, int h) {
         if (!texture) { return; }
         const SDL_Rect target{x, y, w, h};
@@ -2419,15 +2488,17 @@ void drawBag(SDL_Renderer* renderer, const BagAssets& assets, const BagState& ba
         // values, keeping the original panel chrome.
         fill(renderer, {ox + 10, oy + 40, 336, 30}, {13,22,34,232});
         std::ostringstream heroLine;
-        heroLine << "Lv" << scene.growth().level() << "  HP " << scene.hero().body.hp << '/' << scene.growth().maxHp()
-                 << "  MP " << scene.hero().mp << '/' << scene.growth().maxMp();
+        heroLine << (bagOwner == 1 ? "P2 " : "") << "Lv" << bagGrowth.level() << "  HP " << bagActor.body.hp << '/'
+                 << bagGrowth.maxHp() << "  MP " << bagActor.mp << '/' << bagGrowth.maxMp();
         font.draw(renderer, heroLine.str().c_str(), ox + 16, oy + 46, white, 12);
-        font.draw(renderer, gamepadMode ? "B关闭 L/R切页 A装备 X强化" : "B关闭 TAB切换 ENTER装备 E强化",
+        font.draw(renderer, gamepadMode
+                  ? (bagOwner == 1 ? "B关闭 L/R切页 A装备 X强化 Y换人" : "B关闭 L/R切页 A装备 X强化 Y换人")
+                  : (bagOwner == 1 ? "B关闭 TAB切换 ENTER装备 E强化 Q换人" : "B关闭 TAB切换 ENTER装备 E强化 Q换人"),
                   ox + 180, oy + 46, muted, 10);
         fill(renderer, {ox + 12, oy + 238, 336, 128}, {13,22,34,232});
         font.draw(renderer, "已装备", ox + 18, oy + 246, gold, 13);
         int line = 0;
-        for (const auto& item : scene.equipment()) {
+        for (const auto& item : scene.equipment(bagOwner)) {
             SDL_Texture* icon = bagEquipmentIcon(assets, item.id);
             blit(icon, ox + 18, oy + 268 + line * 40, 32, 32);
             font.draw(renderer, equipmentLabel(item).c_str(), ox + 56, oy + 270 + line * 40, white, 12);
@@ -2436,7 +2507,7 @@ void drawBag(SDL_Renderer* renderer, const BagAssets& assets, const BagState& ba
             ++line;
         }
         if (bag.tab == 0) {
-            font.draw(renderer, "背包装备", ox + 372, oy + 42, gold, 13);
+            font.draw(renderer, bagOwner == 1 ? "P2 背包装备" : "背包装备", ox + 372, oy + 42, gold, 13);
             const int first = std::max(0, bag.cursor - 5);
             for (int row = 0; row < 6; ++row) {
                 const int index = first + row;
@@ -2477,7 +2548,7 @@ void drawBag(SDL_Renderer* renderer, const BagAssets& assets, const BagState& ba
     fill(renderer, {ox + 14, oy + 26, 270, 30}, {13,22,34,255});
     fill(renderer, {ox + 14, oy + 58, 270, 76}, {13,22,34,255});
     fill(renderer, {ox + 292, oy + 24, 362, 320}, {13,22,34,255});
-    font.draw(renderer, "武器强化", ox + 22, oy + 30, gold, 14);
+    font.draw(renderer, bagOwner == 1 ? "P2 武器强化" : "武器强化", ox + 22, oy + 30, gold, 14);
     if (bag.cursor < 0 || bag.cursor >= int(inventory.size())) {
         font.draw(renderer, "没有可强化的装备", ox + 22, oy + 64, muted, 13);
         font.draw(renderer, "ESC 返回", ox + 22, oy + 360, white, 12);
@@ -3461,11 +3532,15 @@ int main(int argc, char** argv) {
                 std::strcmp(argv[i], "--replay") == 0 ||
                 std::strcmp(argv[i], "--smoke-entry") == 0 ||
                 std::strcmp(argv[i], "--smoke-netmenu") == 0 ||
+                std::strcmp(argv[i], "--smoke-lanmenu") == 0 ||
                 std::strcmp(argv[i], "--smoke-continue") == 0 ||
                 std::strcmp(argv[i], "--smoke-help") == 0 ||
                 std::strcmp(argv[i], "--smoke-maker") == 0 ||
                 std::strcmp(argv[i], "--smoke-flow") == 0 ||
-                std::strcmp(argv[i], "--smoke-flow2") == 0;
+                std::strcmp(argv[i], "--smoke-flow2") == 0 ||
+                std::strcmp(argv[i], "--smoke-lanmenu") == 0 ||
+                std::strcmp(argv[i], "--lan-host") == 0 ||
+                std::strcmp(argv[i], "--lan-client") == 0;
             if (!debugOnly) { return true; }
         }
         return false;
@@ -3494,6 +3569,10 @@ int main(int argc, char** argv) {
     // --smoke-netmenu walks 主菜单 -> 双人 -> 互联网子菜单,停在 NetMenu 页。
     // 联机子菜单是文本行布局(不是原版木牌按钮),用它做截图/冒烟验收。
     bool smokeNetMenu = false;
+    // --smoke-lanmenu:与 --lan-host 一起用时,主机不直接进关卡,而是从主菜单
+    // 走"双人 -> 局域网 -> 创建房间",停在房间等待页(LanRoom)等客机加入,
+    // 验证"开局先选房间等待连接"的完整菜单路径。
+    bool smokeLanMenu = false;
     // --smoke-continue drives menu1 -> menu3 (Continue) and restores the save.
     bool smokeContinue = false;
     bool smokeFlow = false;
@@ -3685,6 +3764,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--resource-pack") == 0 && i + 1 < argc) { packPath = argv[++i]; }
         else if (std::strcmp(argv[i], "--smoke-entry") == 0) { smokeEntry = true; }
         else if (std::strcmp(argv[i], "--smoke-netmenu") == 0) { smokeNetMenu = true; }
+        else if (std::strcmp(argv[i], "--smoke-lanmenu") == 0) { smokeLanMenu = true; }
         else if (std::strcmp(argv[i], "--smoke-continue") == 0) { smokeContinue = true; }
         else if (std::strcmp(argv[i], "--smoke-help") == 0 && i + 1 < argc) {
             smokeHelp = std::atoi(argv[++i]);
@@ -4214,6 +4294,9 @@ int main(int argc, char** argv) {
     // 创建/加入房间时只有握手对象;真正开赛(主机进关卡/客机收到 START_GAME)
     // 时才创建会话并绑定。
     int lanPendingLevel = 0;      // 客机:START_GAME 指定的关卡;主机:待开赛关卡
+    // 主机已创建房间、正等客机握手进关。用显式标志而不是 appScene==Entry:
+    // 无 --entry-ui 时无头启动的初始场景就是 Play,不能拿菜单场景当等待状态。
+    bool lanHostWaitingJoin = false;
     LanProfile lanProfileSelf;    // 本端档案(名字/职业/外观),握手时发送
     // 互联网联机(M4)。信令/中继服务器撮合房间;打洞成功则直连,失败则走中继。
     // 底层字节仍由 lanTransport(UdpTransport)收发;relayTransport 在其上做
@@ -4291,7 +4374,8 @@ int main(int argc, char** argv) {
     // 这里命中区(entryButtonCount==0)与绘制(drawLanMenuPage)共用一个判断。
     const auto lanPageActive = [&]() {
         return entryMenu.page() == EntryPage::LanMenu || entryMenu.page() == EntryPage::LanClient ||
-               entryMenu.page() == EntryPage::NetMenu || entryMenu.page() == EntryPage::NetClient;
+               entryMenu.page() == EntryPage::NetMenu || entryMenu.page() == EntryPage::NetClient ||
+               entryMenu.page() == EntryPage::LanRoom;
     };
     const auto entryButtons = [&]() -> const EntryButton* {
         if (lanPageActive()) { return entryAssets.twoButtons.data(); }
@@ -4437,6 +4521,12 @@ int main(int argc, char** argv) {
         const EntryPage pageBefore = entryMenu.page();
         const EntryCommand command = entryMenu.activate();
         audio.play(GameAudio::Select); clock.reset(); input.clear();
+        // 房间等待页"取消":停掉正在进行的联机握手/信令,回到模式选择页。
+        if (pageBefore == EntryPage::LanRoom && command == EntryCommand::Back) {
+            if (lanStopAll) { lanStopAll(); }
+            lanStatus.clear();
+            return;
+        }
         if (command == EntryCommand::OpenSingle || command == EntryCommand::OpenTwo ||
             command == EntryCommand::OpenLan || command == EntryCommand::OpenNet ||
             command == EntryCommand::Back) { return; }
@@ -4561,8 +4651,7 @@ int main(int argc, char** argv) {
                 setFarBackground(farFile.empty() ? nullptr : farFile.c_str());
                 switchScene(next, campaign, true, nullptr);
                 // 联机主机:本地确定关卡后,通知客机同一关卡并绑定主机会话。
-                if (lanMode == 1 && lanStartHostLevelCb) { lanStartHostLevelCb(); }
-                previousCamera = 0; village.close(); input.clear(); clock.reset();
+                if (lanMode == 1 && lanStartHostLevelCb) { lanStartHostLevelCb(); }                previousCamera = 0; village.close(); input.clear(); clock.reset();
                 comboHits = 0; comboTimer = 0; comboAlpha = 0.0f; lastHitEvents = battle.hitEvents(); entered = true;
                 audio.music(levelMusicClip(levelId)); audio.play(GameAudio::Select);
                 // Every level transition writes the carried career so a quit
@@ -4706,23 +4795,25 @@ int main(int argc, char** argv) {
         lanSignalPhase = 0;
         lanRoomCode.clear();
         lanPendingLevel = 0;
+        lanHostWaitingJoin = false;
     };
     lanStopAll = [&]() { stopLan(); };
     // 菜单动作。
     lanMenuCreateRoom = [&]() {
         if (!ensureLanTransport()) { return; }
-        // 主机创建房间:载入第 1 关(campaign 双人场景),创建会话并立即把
-        // START_GAME 广播出去(此时可能还没有客机;LAN_HOST 会周期重发发现应答,
-        // 客机加入后主机在 poll 中根据 peer 状态发送 START_GAME,见 lanStartHostLevel
-        // 之外的重发逻辑)。
+        // 主机创建房间:只建立 LanHost 并进入"房间等待页"(LanRoom),不立刻
+        // 载入关卡。客机在 poll 中握手完成后(lanHost->clientJoined())才由
+        // lanPollAndSync 调 lanStartHostLevel 进关并下发 START_GAME——这满足
+        // "开局先选房间、等待连接"的流程。
         lanMode = 1;
         lanProfileSelf = makeLanProfile();
         coopActive = true;
         lanHost = std::make_unique<LanHost>(lanTransport, lanProfileSelf, 1, lanResourceCrc());
         lanHost->open(SDL_GetTicks());
-        lanStartHostLevel(1);
-        appScene = AppScene::Play;
-        lanStatus = "hosting room: waiting for client";
+        lanHostWaitingJoin = true;
+        lanStatus = "room open: waiting for client...";
+        entryMenu.setRoomInternet(false);
+        entryMenu.open(EntryPage::LanRoom);
         std::printf("lan_host_open port=%u\n", unsigned(lanTransport.localAddress().port));
     };
     lanMenuJoinRoom = [&]() {
@@ -4789,6 +4880,9 @@ int main(int argc, char** argv) {
         netSendSignal(SignalMessage::RegisterRoom, encodeRoomAnnounce(announce));
         lanSignalPhase = 1; // 等待 ROOM_CREATED
         lanSignalStatus = "registering room...";
+        // 进入房间等待页:服务器分配房间码后显示在页面上,然后等客机打洞+握手。
+        entryMenu.setRoomInternet(true);
+        entryMenu.open(EntryPage::LanRoom);
     };
     // 客机:打开房间码输入页。
     lanMenuNetJoinRoom = [&]() {
@@ -4860,10 +4954,10 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "net_punch_done direct=%d probes=%d\n",
                             int(lanRelay->direct()), lanRelay->probesSent());
                 if (lanMode == 3 && lanHost) {
-                    // 主机在收到 PEER_ENDPOINT 时已用 *lanRelay 建好 LanHost,
-                    // 这里只需进关卡并下发 START_GAME。
-                    lanStartHostLevel(1);
-                    appScene = AppScene::Play;
+                    // 主机:打洞完成只表示通道打通,还要等客机的 JOIN_REQ 握手
+                    // (clientJoined)。进关卡与 START_GAME 由 lanPollAndSync 在
+                    // clientJoined 后触发,主机因此在房间码页等待连接。
+                    lanSignalStatus = "peer punched, waiting for client...";
                 } else if (lanMode == 4 && lanClient) {
                     lanClient->setTransport(*lanRelay);
                     lanClient->join(lanRelay->peerAddress(), now);
@@ -4912,6 +5006,7 @@ int main(int argc, char** argv) {
                     lanHost.reset();
                     lanHost = std::make_unique<LanHost>(*lanRelay, lanProfileSelf, 1, lanResourceCrc());
                     lanHost->open(now);
+                    lanHostWaitingJoin = true; // 打洞后仍需等客机握手,才进关卡
                 }
                 lanSignalPhase = 3; // 打洞中
                 lanSignalStatus = "punching through NAT...";
@@ -4941,7 +5036,19 @@ int main(int argc, char** argv) {
             // 打洞完成前绝不轮询编排层:若在打洞中调用 poll,编排层会先于
             // RelayTransport 把对方的打洞探测包从 socket 取走,导致永久打不通。
             if (lanRelay && lanRelay->ready()) {
-                if (lanMode == 3 && lanHost) { lanHost->poll(now); }
+                if (lanMode == 3 && lanHost) {
+                    lanHost->poll(now);
+                    // 互联网主机:打洞完成后先停在房间码页等客机握手;客机加入
+                    // (clientJoined)后才进关发 START_GAME。
+                    if (lanHostWaitingJoin && lanHost->clientJoined() && !lanSession) {
+                        lanHostWaitingJoin = false;
+                        coopActive = true;
+                        appScene = AppScene::Play;
+                        lanStartHostLevel(1);
+                        lanSignalStatus = "client joined, entering level";
+                        entryMenu.open(EntryPage::Main);
+                    }
+                }
                 else if (lanMode == 4 && lanClient) {
                     lanClient->poll(now);
                     if (lanClient->started() && !lanSession) {
@@ -4958,6 +5065,16 @@ int main(int argc, char** argv) {
         }
         if (lanMode == 1 && lanHost) {
             lanHost->poll(now);
+            // 局域网主机:房间等待页上等到客机握手完成才载入第 1 关并下发
+            // START_GAME(满足"开局先选房间等待连接")。
+            if (lanHostWaitingJoin && lanHost->clientJoined() && !lanSession) {
+                lanHostWaitingJoin = false;
+                coopActive = true;
+                appScene = AppScene::Play;
+                lanStartHostLevel(1);
+                entryMenu.open(EntryPage::Main); // 离开房间页;进入 Play 后不会再绘制它
+                std::printf("lan_host_client_joined level=1\n");
+            }
         } else if (lanMode == 2 && lanClient) {
             lanClient->poll(now);
             // 客机开赛:START_GAME 到达后载入主机指定的关卡(仅一次)。
@@ -4967,6 +5084,8 @@ int main(int argc, char** argv) {
                     coopActive = true;
                     appScene = AppScene::Play;
                     loadLanLevel(level, 1);
+                    // 客机也在房间码页等待,进场后把菜单复位,避免返回时残留房间页。
+                    if (entryMenu.page() == EntryPage::LanRoom) { entryMenu.open(EntryPage::Main); }
                 }
             }
             // 客机菜单页刷新房间列表。
@@ -5138,9 +5257,18 @@ int main(int argc, char** argv) {
         coopActive = true;
         lanHost = std::make_unique<LanHost>(lanTransport, lanProfileSelf, 1, lanResourceCrc());
         lanHost->open(SDL_GetTicks());
-        lanStartHostLevel(1);
-        appScene = AppScene::Play;
-        std::printf("lan_debug_host level=1 port=%u\n", unsigned(lanTransport.localAddress().port));
+        if (smokeLanMenu) {
+            // 走菜单路径:主菜单 -> 双人 -> 局域网 -> 创建房间,停在房间等待页。
+            entryMenu.open(EntryPage::LanRoom);
+            entryMenu.setRoomInternet(false);
+            lanHostWaitingJoin = true;
+            lanStatus = "room open: waiting for client...";
+            std::printf("lan_debug_host room-wait port=%u\n", unsigned(lanTransport.localAddress().port));
+        } else {
+            lanStartHostLevel(1);
+            appScene = AppScene::Play;
+            std::printf("lan_debug_host level=1 port=%u\n", unsigned(lanTransport.localAddress().port));
+        }
     } else if (lanDebugMode == 2) {
         // 客机绑定临时端口(0),避免与主机固定端口冲突;lanDebugPort 是目标主机端口。
         const std::uint16_t savedPort = lanDebugPort;
@@ -5564,11 +5692,14 @@ int main(int argc, char** argv) {
             else if (code == SDL_CONTROLLER_BUTTON_DPAD_DOWN) { entryMenu.move(1); entryPressed = false; }
             else if (code == SDL_CONTROLLER_BUTTON_A) { activateEntry(); timingResetOut = true; }
             else if (code == SDL_CONTROLLER_BUTTON_B) {
+                // 房间等待页按 B 取消:先停掉联机握手/信令再回模式选择页。
+                const bool wasRoom = entryMenu.page() == EntryPage::LanRoom;
 #ifdef __SWITCH__
                 entryMenu.back();
 #else
                 if (!entryMenu.back()) { running = false; }
 #endif
+                if (wasRoom) { if (lanStopAll) { lanStopAll(); } lanStatus.clear(); }
             }
             return;
         }
@@ -5645,29 +5776,35 @@ int main(int argc, char** argv) {
             if (code == SDL_CONTROLLER_BUTTON_B || code == SDL_CONTROLLER_BUTTON_START) {
                 if (bag.mode == 1) { bag.mode = 0; } else { bag.open = false; }
             } else if (scene && bag.mode == 0) {
-                const int count = int(scene->inventory().size());
-                if (count > 0 && (code == SDL_CONTROLLER_BUTTON_DPAD_UP || code == SDL_CONTROLLER_BUTTON_DPAD_DOWN)) {
+                // 双人:Y 在 P1/P2 的背包之间切换(单人时无效果)。
+                const int owner = bag.owner == 1 && scene->coop() ? 1 : 0;
+                const int count = int(scene->inventory(owner).size());
+                if (code == SDL_CONTROLLER_BUTTON_Y && scene->coop()) {
+                    bag.owner = owner == 0 ? 1 : 0;
+                    bag.cursor = 0; bag.notice.clear(); bag.noticeTicks = 0;
+                } else if (count > 0 && (code == SDL_CONTROLLER_BUTTON_DPAD_UP || code == SDL_CONTROLLER_BUTTON_DPAD_DOWN)) {
                     bag.cursor = (bag.cursor + (code == SDL_CONTROLLER_BUTTON_DPAD_UP ? count - 1 : 1)) % count;
                 } else if (code == SDL_CONTROLLER_BUTTON_LEFTSHOULDER || code == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) {
                     bag.tab ^= 1;
                 } else if (code == SDL_CONTROLLER_BUTTON_X) {
                     if (count > 0) { bag.mode = 1; bag.notice.clear(); bag.noticeTicks = 0; }
                 } else if (code == SDL_CONTROLLER_BUTTON_A) {
-                    if (count > 0 && scene->equipInventory(std::size_t(bag.cursor))) { bag.notice = "装备已更换"; }
+                    if (count > 0 && scene->equipInventory(std::size_t(bag.cursor), owner)) { bag.notice = "装备已更换"; }
                     else { bag.notice = "该物品不能装备"; }
                     bag.noticeTicks = 120;
                 }
-            } else if (scene && bag.mode == 1 && bag.cursor < int(scene->inventory().size())) {
+            } else if (scene && bag.mode == 1 && bag.cursor < int(scene->inventory(bag.owner).size())) {
+                const int owner = bag.owner == 1 && scene->coop() ? 1 : 0;
                 if (code == SDL_CONTROLLER_BUTTON_X) {
-                    const Equipment& item = scene->inventory()[std::size_t(bag.cursor)];
+                    const Equipment& item = scene->inventory(owner)[std::size_t(bag.cursor)];
                     SourceScene::EnhanceRequest request;
                     request.matchingGems = std::min(3, scene->materialCount(equipmentGemKind(item.id)));
                     request.luckGem = bag.luck; request.wishGem = bag.wish; request.protectGem = bag.protect;
-                    const EnhanceResult result = scene->enhanceInventory(std::size_t(bag.cursor), request);
+                    const EnhanceResult result = scene->enhanceInventory(std::size_t(bag.cursor), request, owner);
                     bag.notice = !result.attempted ? "无法强化" : result.success ? "强化成功" :
                                  result.destroyed ? "强化失败，装备已损毁" : "强化失败，装备保留";
                     bag.noticeTicks = 120;
-                    const int remaining = int(scene->inventory().size());
+                    const int remaining = int(scene->inventory(owner).size());
                     bag.cursor = remaining > 0 ? std::clamp(bag.cursor, 0, remaining - 1) : 0;
                 } else if (code == SDL_CONTROLLER_BUTTON_Y) {
                     bag.luck = !bag.luck;
@@ -5698,7 +5835,7 @@ int main(int argc, char** argv) {
         }
         if (!(appScene == AppScene::Entry) && code == keymap.binding(BindAction::Bag).pad &&
             battle.sourceScene() && bagAssets.ready) {
-            bag.open = true; bag.mode = 0; bag.tab = 0; bag.cursor = 0; bag.notice.clear(); bag.noticeTicks = 0;
+            bag.open = true; bag.mode = 0; bag.tab = 0; bag.owner = 0; bag.cursor = 0; bag.notice.clear(); bag.noticeTicks = 0;
             bag.luck = bag.wish = bag.protect = false;
             clock.reset(); input.clear(); timingResetOut = true;
             return;
@@ -5794,17 +5931,24 @@ int main(int argc, char** argv) {
             SourceScene* scene = battle.sourceScene();
             if (bag.mode == 0) {
                 const int ox = 172, oy = 100;
+                // 双人:点击左上角角色信息行切换 P1/P2 的背包。
+                if (scene->coop() && x >= ox + 16 && x < ox + 240 && y >= oy + 44 && y < oy + 72) {
+                    bag.owner = bag.owner == 1 ? 0 : 1;
+                    bag.cursor = 0; bag.notice.clear(); bag.noticeTicks = 0;
+                    clock.reset(); input.clear(); timingResetOut = true; return;
+                }
                 if (x >= ox + 366 && x < ox + 598 && y >= oy + 36 && y < oy + 62) {
                     bag.tab ^= 1; clock.reset(); input.clear(); timingResetOut = true; return;
                 }
-                const int count = int(scene->inventory().size());
+                const int owner = bag.owner == 1 && scene->coop() ? 1 : 0;
+                const int count = int(scene->inventory(owner).size());
                 if (count > 0 && x >= ox + 366 && x < ox + 598 && y >= oy + 66 && y < oy + 306) {
                     const int first = std::max(0, bag.cursor - 5);
                     const int row = int(y - (oy + 66)) / 40;
                     const int idx = first + row;
                     if (idx >= 0 && idx < count) {
                         if (bag.cursor == idx) {
-                            bag.notice = scene->equipInventory(std::size_t(idx)) ? "装备已更换，属性已重新计算" : "该物品不能装备";
+                            bag.notice = scene->equipInventory(std::size_t(idx), owner) ? "装备已更换，属性已重新计算" : "该物品不能装备";
                             bag.noticeTicks = 120;
                         } else {
                             bag.cursor = idx;
@@ -5832,6 +5976,11 @@ int main(int argc, char** argv) {
                         row = int((y - 252) / 40);
                         const int count = entryMenu.itemCount();
                         if (row >= 0 && row < count) { entryMenu.setSelection(row); entryPressed = true; entryPressedIndex = row; }
+                    }
+                } else if (entryMenu.page() == EntryPage::LanRoom) {
+                    // 房间等待页:整块"取消"行(位于 y=252+128=380 附近)。
+                    if (x >= 340 && x < 880 && y >= 372 && y < 412) {
+                        entryMenu.setSelection(0); entryPressed = true; entryPressedIndex = 0;
                     }
                 } else {
                     const int rooms = entryMenu.lanRoomCount();
@@ -6129,7 +6278,12 @@ int main(int argc, char** argv) {
                         lanRoomCode.pop_back(); entryMenu.setRoomCode(lanRoomCode);
                     }
                     else if (key == SDL_SCANCODE_RETURN || key == SDL_SCANCODE_SPACE) { activateEntry(); timingReset = true; }
-                    else if (key == SDL_SCANCODE_ESCAPE) { if (!entryMenu.back()) { running = false; } }
+                    else if (key == SDL_SCANCODE_ESCAPE) {
+                        // 房间等待页 ESC 取消:停掉联机后再返回上一级。
+                        const bool wasRoom = entryMenu.page() == EntryPage::LanRoom;
+                        if (!entryMenu.back()) { running = false; }
+                        if (wasRoom) { if (lanStopAll) { lanStopAll(); } lanStatus.clear(); }
+                    }
                     continue;
                 }
                 if ((appScene == AppScene::RoleSelect)) {
@@ -6159,8 +6313,13 @@ int main(int argc, char** argv) {
                         // the panel behind it stays open like the original.
                         if (bag.mode == 1) { bag.mode = 0; } else { bag.open = false; }
                     } else if (scene && bag.mode == 0) {
-                        const int count = int(scene->inventory().size());
-                        if (key == SDL_SCANCODE_UP || key == SDL_SCANCODE_W || key == SDL_SCANCODE_DOWN || key == SDL_SCANCODE_S) {
+                        const int owner = bag.owner == 1 && scene->coop() ? 1 : 0;
+                        const int count = int(scene->inventory(owner).size());
+                        if (key == SDL_SCANCODE_Q && scene->coop()) {
+                            // 双人:Q 在 P1/P2 的背包之间切换。
+                            bag.owner = owner == 0 ? 1 : 0;
+                            bag.cursor = 0; bag.notice.clear(); bag.noticeTicks = 0;
+                        } else if (key == SDL_SCANCODE_UP || key == SDL_SCANCODE_W || key == SDL_SCANCODE_DOWN || key == SDL_SCANCODE_S) {
                             if (count > 0) {
                                 bag.cursor = (bag.cursor + (key == SDL_SCANCODE_UP || key == SDL_SCANCODE_W ? count - 1 : 1)) % count;
                             }
@@ -6169,32 +6328,33 @@ int main(int argc, char** argv) {
                         } else if (key == SDL_SCANCODE_E) {
                             if (count > 0) { bag.mode = 1; bag.notice.clear(); bag.noticeTicks = 0; }
                         } else if (key == SDL_SCANCODE_RETURN) {
-                            if (count > 0 && scene->equipInventory(std::size_t(bag.cursor))) {
+                            if (count > 0 && scene->equipInventory(std::size_t(bag.cursor), owner)) {
                                 bag.notice = "装备已更换，属性已重新计算";
                             } else {
                                 bag.notice = "该物品不能装备";
                             }
                             bag.noticeTicks = 120;
                         }
-                    } else if (scene && bag.mode == 1 && bag.cursor < int(scene->inventory().size())) {
+                    } else if (scene && bag.mode == 1 && bag.cursor < int(scene->inventory(bag.owner).size())) {
+                        const int owner = bag.owner == 1 && scene->coop() ? 1 : 0;
                         if (key == SDL_SCANCODE_1) { bag.luck = !bag.luck; }
                         else if (key == SDL_SCANCODE_2) { bag.wish = !bag.wish; }
                         else if (key == SDL_SCANCODE_3) { bag.protect = !bag.protect; }
                         else if (key == SDL_SCANCODE_E) { bag.mode = 0; }
                         else if (key == SDL_SCANCODE_RETURN) {
-                            const Equipment& item = scene->inventory()[std::size_t(bag.cursor)];
+                            const Equipment& item = scene->inventory(owner)[std::size_t(bag.cursor)];
                             SourceScene::EnhanceRequest request;
                             request.matchingGems = std::min(3, scene->materialCount(equipmentGemKind(item.id)));
                             request.luckGem = bag.luck;
                             request.wishGem = bag.wish;
                             request.protectGem = bag.protect;
-                            const EnhanceResult result = scene->enhanceInventory(std::size_t(bag.cursor), request);
+                            const EnhanceResult result = scene->enhanceInventory(std::size_t(bag.cursor), request, owner);
                             if (!result.attempted) { bag.notice = "无法强化：缺少对应强化石或特殊宝石"; }
                             else if (result.success) { bag.notice = "强化成功，装备等级提升"; }
                             else if (result.destroyed) { bag.notice = "强化失败，装备已损毁"; }
                             else { bag.notice = "强化失败，装备保留"; }
                             bag.noticeTicks = 120;
-                            const int remaining = int(scene->inventory().size());
+                            const int remaining = int(scene->inventory(owner).size());
                             bag.cursor = remaining > 0 ? std::clamp(bag.cursor, 0, remaining - 1) : 0;
                         }
                     }
@@ -6202,7 +6362,7 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 if (keymap.matchesKey(BindAction::Bag, int(key)) && battle.sourceScene() && bagAssets.ready && !pause.paused()) {
-                    bag.open = true; bag.mode = 0; bag.tab = 0; bag.cursor = 0; bag.notice.clear(); bag.noticeTicks = 0;
+                    bag.open = true; bag.mode = 0; bag.tab = 0; bag.owner = 0; bag.cursor = 0; bag.notice.clear(); bag.noticeTicks = 0;
                     bag.luck = bag.wish = bag.protect = false;
                     clock.reset(); input.clear(); timingReset = true;
                     continue;
@@ -6623,7 +6783,10 @@ int main(int argc, char** argv) {
                 drawMakerOverlay(renderer, entryAssets, uiFont, gamepadMode);
             } else if (lanPageActive()) {
                 const auto& rooms = lanClient ? lanClient->rooms() : emptyLanRooms;
-                drawLanMenuPage(renderer, entryAssets, 1, entryMenu, rooms, lanStatus.c_str(), uiFont, gamepadMode);
+                drawLanMenuPage(renderer, entryAssets, 1, entryMenu, rooms,
+                                (entryMenu.page() == EntryPage::LanRoom || entryMenu.page() == EntryPage::NetMenu ||
+                                 entryMenu.page() == EntryPage::NetClient) ? lanSignalStatus.c_str() : lanStatus.c_str(),
+                                uiFont, gamepadMode);
             } else {
                 const int pageIndex = entryPageIndex();
                 const char* footer = gamepadMode

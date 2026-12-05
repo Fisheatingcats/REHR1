@@ -314,6 +314,21 @@ int main(int argc, char** argv) {
           "internet back returns to the two-player submenu");
     menu.setSelection(3);
     check(menu.activate() == EntryCommand::Back && menu.page() == EntryPage::Main, "two player back returns to the main menu");
+    // 房间等待页(LanRoom):只有一行"取消",activate 即取消并回到模式选择页。
+    menu.open(EntryPage::LanRoom);
+    check(menu.itemCount() == EntryMenu::kLanRoomItems && menu.selection() == 0,
+          "room-wait page shows a single cancel row");
+    menu.setRoomInternet(false);
+    check(menu.activate() == EntryCommand::Back && menu.page() == EntryPage::LanMenu,
+          "cancelling a LAN room returns to the LAN submenu");
+    menu.open(EntryPage::LanRoom);
+    menu.setRoomInternet(true);
+    check(menu.activate() == EntryCommand::Back && menu.page() == EntryPage::NetMenu,
+          "cancelling an internet room returns to the online submenu");
+    menu.open(EntryPage::LanRoom);
+    menu.setRoomInternet(true);
+    check(menu.back() && menu.page() == EntryPage::NetMenu, "back from the room-wait page matches its internet parent");
+    menu.open(EntryPage::Main);
     menu.setSelection(2);
     check(menu.activate() == EntryCommand::Settings, "key settings is reported as a separate action");
     menu.setSelection(3);

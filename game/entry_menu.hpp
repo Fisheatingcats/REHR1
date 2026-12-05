@@ -8,7 +8,9 @@ namespace heroroad {
 // original Flash build had no networking. LanMenu is the mode picker
 // (create / join / back), LanClient lists discovered rooms plus a rescan row.
 // NetMenu/NetClient 是互联网(M4)分支:创建房间显示房间码、加入房间需要输入房间码。
-enum class EntryPage { Main, Single, Two, LanMenu, LanClient, NetMenu, NetClient };
+// LanRoom 是"开局房间等待页":主机创建房间后停在这里显示房间码/等待客机,
+// 客机加入(或互联网打洞完成)后才离开菜单进入关卡。整页只有一行"取消"。
+enum class EntryPage { Main, Single, Two, LanMenu, LanClient, NetMenu, NetClient, LanRoom };
 
 enum class EntryCommand {
     None,
@@ -47,6 +49,8 @@ public:
     static constexpr int kLanMaxRooms = 8;
     // 互联网模式页:创建房间 / 输入房间码加入 / 返回。
     static constexpr int kNetMenuItems = 3;
+    // 房间等待页:只有一行"取消",所以 itemCount 恒为 1。
+    static constexpr int kLanRoomItems = 1;
 
     EntryPage page() const { return page_; }
     int selection() const { return selection_; }
@@ -57,6 +61,7 @@ public:
         if (page_ == EntryPage::LanMenu) { return kLanMenuItems; }
         if (page_ == EntryPage::NetMenu) { return kNetMenuItems; }
         if (page_ == EntryPage::NetClient) { return 2; } // 房间码输入 + 返回
+        if (page_ == EntryPage::LanRoom) { return kLanRoomItems; } // 仅"取消"
         // 客机页:发现到的房间行 + 返回一行。
         return lanRoomCount_ + 1;
     }
@@ -128,6 +133,11 @@ public:
             open(EntryPage::NetMenu);
             return EntryCommand::Back;
         }
+        if (page_ == EntryPage::LanRoom) {
+            // 房间等待页只有"取消"一行,整行都是取消。
+            open(roomInternet_ ? EntryPage::NetMenu : EntryPage::LanMenu);
+            return EntryCommand::Back;
+        }
         // 客机页:房间行 -> 加入;最后一行 -> 返回。
         if (selection_ < lanRoomCount_) { return EntryCommand::LanStart; }
         open(EntryPage::LanMenu);
@@ -139,6 +149,11 @@ public:
         // 客机/主机页返回上一层模式选择,其余直接回主菜单。
         if (page_ == EntryPage::LanClient) { open(EntryPage::LanMenu); return true; }
         if (page_ == EntryPage::NetClient) { open(EntryPage::NetMenu); return true; }
+        // 房间等待页取消后回到各自的模式选择页(局域/互联网)。
+        if (page_ == EntryPage::LanRoom) {
+            open(roomInternet_ ? EntryPage::NetMenu : EntryPage::LanMenu);
+            return true;
+        }
         if (page_ == EntryPage::LanMenu || page_ == EntryPage::NetMenu) { open(EntryPage::Two); return true; }
         open(EntryPage::Main);
         return true;
@@ -153,6 +168,7 @@ public:
             case EntryPage::LanClient: return "lanclient";
             case EntryPage::NetMenu: return "netmenu";
             case EntryPage::NetClient: return "netclient";
+            case EntryPage::LanRoom: return "lanroom";
         }
         return "main";
     }
@@ -160,12 +176,16 @@ public:
     // 互联网房间码(由应用层填入,菜单只负责显示与行选择)。
     void setRoomCode(const std::string& code) { roomCode_ = code; }
     const std::string& roomCode() const { return roomCode_; }
+    // 房间等待页的取消目标:互联网房间回 NetMenu,局域网房间回 LanMenu。
+    void setRoomInternet(bool internet) { roomInternet_ = internet; }
+    bool roomInternet() const { return roomInternet_; }
 
 private:
     EntryPage page_ = EntryPage::Main;
     int selection_ = 0;
     bool hasSave_ = false;
     int lanRoomCount_ = 0;
+    bool roomInternet_ = false;
     std::string roomCode_;
 };
 

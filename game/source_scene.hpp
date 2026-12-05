@@ -108,6 +108,10 @@ struct SourceEnemy {
     // bigrole1.dealCommond keeps curTar across teamArr [hero, pet]: -1 none,
     // 0 the hero, 1 the battle pet. searchCurTar scans the array in that order.
     int tarKind = -1;
+    // 击杀归属(反编译 allrole.curTar 语义):敌人死亡时 leftExp 把经验交给
+    // 最后一个命中它的角色。0 = 尚无命中者,1 = P1(含 P1 的宠物/弹道),
+    // 2 = P2。双人时经验只给击杀者,不共享。单人恒为 0/1,不影响单人哈希。
+    int killer = 0;
 };
 // Gameplay events produced inside tick(); the platform layer only consumes
 // them for audio instead of reverse-engineering action phases.
@@ -251,28 +255,38 @@ public:
     // fightMain.checkOver: true once gameOver(false) stopped the fight.
     bool defeated() const { return defeated_; }
     const HeroGrowth& growth() const { return growth_; }
+    // 双人:P2 的独立成长(等级/经验),供顶部第二面板与存档使用。
+    const HeroGrowth& growth2() const { return growth2_; }
     // mrEquipDealer.dealPro output for the equipped weapon and dress.
-    const std::vector<Equipment>& equipment() const { return equipment_; }
-    EquipStats equipmentStats() const { return heroroad::equipmentStats(equipment_); }
+    // 双人:P2 有独立的装备栏(owner=1)。owner 只区分两位主角;单人(或双人未
+    // 开启)时任何 owner 都会落到 P1,调用方可以无条件传当前背包所有者。
+    const std::vector<Equipment>& equipment(int owner = 0) const {
+        return owner == 1 && twoPlayer_ ? equipment2_ : equipment_;
+    }
+    EquipStats equipmentStats(int owner = 0) const { return heroroad::equipmentStats(equipment(owner)); }
     // Collected equipment keeps the drop's random property rolls; the bag/equip
     // UI is not ported yet, so collected items are not auto-equipped.
-    const std::vector<Equipment>& inventory() const { return inventory_; }
+    const std::vector<Equipment>& inventory(int owner = 0) const {
+        return owner == 1 && twoPlayer_ ? inventory2_ : inventory_;
+    }
     const std::vector<int>& materials() const { return materials_; }
     int materialCount(int id) const;
     void addMaterial(int id, int count = 1);
     // Knapsack: bag capacity is 60 equipment entries. The unported bag UI calls
     // this for chest/quest rewards; drops go through collectNearby.
-    bool addToInventory(const Equipment& item);
+    bool addToInventory(const Equipment& item, int owner = 0);
     // Equips a bag entry into its weapon or armor category, returning the
     // previously equipped item to the bag. Helmet/shield slots are not ported.
-    bool equipInventory(std::size_t index);
+    bool equipInventory(std::size_t index, int owner = 0);
     // GoodsConsolidate.consolidateHandle applied to one bag item. Gems are
     // selected by count and special flags instead of the unported bag UI.
+    // Gems/materials are a shared pool between the two heroes, so增强总是从 P1
+    // 的材料列表里消耗。
     struct EnhanceRequest {
         int matchingGems = 0;
         bool wrongGem = false, luckGem = false, wishGem = false, protectGem = false;
     };
-    EnhanceResult enhanceInventory(std::size_t index, const EnhanceRequest& request);
+    EnhanceResult enhanceInventory(std::size_t index, const EnhanceRequest& request, int owner = 0);
     int cameraX() const { return cameraX_; }
     bool cleared() const { return cleared_; }
     int winFrames() const { return winFrames_; }
@@ -333,7 +347,7 @@ private:
     void addWorldLight(SourceLightKind kind);
     void tickLights();
     void setShake(int ticks);
-    void applyEquipment();
+    void applyEquipment(int owner = 0);
     void emit(SourceEventType type, int id = 0, int light = 1) { events_.push_back(SourceEvent{type, id, light}); }
     void dealHit();
     // 双人 P2 的普攻命中判定,与 hitEnemy 相同的伤害公式,但以 hero2_ 为攻击方
@@ -352,6 +366,10 @@ private:
     void skillMovement();
     bool hitWithProjectile(SourceActor& enemy, bool* acquired, const SourceProjectile& projectile);
     bool hitEnemy(SourceActor& enemy, bool* acquired);
+    // 击杀归属:敌人被某个攻击命中时把 curTar(反编译语义)记到它身上,死亡时
+    // 据此把经验交给击杀者。id == 0 时按 actor 地址反查。
+    void markKiller(SourceEnemy& entry, int who, SourceActor* actor = nullptr);
+    void grantKillExperience(SourceEnemy& entry, int exp);
     void spawnBattlePet();
     void applyPetStats(bool heal);
     void syncPetRecord();
@@ -435,6 +453,10 @@ private:
     std::vector<SourceProjectile> projectiles_;
     std::vector<Equipment> equipment_;
     std::vector<Equipment> inventory_;
+    // 双人:P2 的独立装备栏与背包。P1/P2 的掉落各进各的背包(谁捡到归谁),
+    // 材料/宝石仍共享 materials_。单人时这两个容器始终为空。
+    std::vector<Equipment> equipment2_;
+    std::vector<Equipment> inventory2_;
     std::vector<int> materials_;
     std::vector<Pet> pets_;
     int activePet_ = -1;

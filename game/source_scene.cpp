@@ -199,12 +199,20 @@ void SourceScene::setCoop(bool enabled) {
     growth2_ = HeroGrowth(false);
     if (growth_.level() > 1) { growth2_.setProgress(growth_.level() - 1, 0); }
     hero2_.body.box = {level_.spawnX() + 50 - 15, level_.spawnY() - 70, 30, 70};
-    hero2_.body.hp = growth2_.maxHp();
     hero2_.body.facing = -1;
     // 鍩虹鎴樺＋灞炴€?鍙傝€?mainrole1 鍒濆):鐗╃悊鏀诲嚮/闃插尽鍙栦綆鍊?鏃?MP銆?
     hero2_.pAtt = 10; hero2_.pDef = 0; hero2_.mAtt = 0; hero2_.mDef = 0;
     hero2_.hitPower = 10;
     hero2_.mp = 0;
+    // P2 的独立装备栏:与 P1 相同的战士初始武器/衣服(creatRoleMc 101/401),
+    // 之后 P2 捡到的装备只进 inventory2_,换装也只影响 hero2_。
+    equipment2_.clear();
+    equipment2_.push_back(Equipment{101, 0, {}});
+    equipment2_.push_back(Equipment{401, 0, {}});
+    inventory2_.clear();
+    applyEquipment(1);
+    // 装备加成计算完再定初始 HP:战士初始装备(401)提供 +100 HP。
+    hero2_.body.hp = growth2_.maxHp();
     hero2_.protectTicks = 20; // 涓庝富鑻遍泟涓€鑷寸殑鏃犳晫绐楀彛
     hero2_.hitLeft = -15; hero2_.hitRight = 15;
     hero2_.hitTop = -70; hero2_.hitBottom = -10;
@@ -227,7 +235,16 @@ void SourceScene::reset() {
     target_.body.hp = level_.id() == 0 ? 0 : 100;
     target_.body.facing = -1;
     ticks_ = 0; hits_ = 0; random_ = 0x594f4e47;
-    waves_.reset(levelWaveSet(level_.id()), levelSpecialSet(level_.id())); enemies_.clear(); enemySerial_ = 0; items_.clear(); inventory_.clear(); materials_.clear(); projectiles_.clear();
+    waves_.reset(levelWaveSet(level_.id()), levelSpecialSet(level_.id())); enemies_.clear(); enemySerial_ = 0; items_.clear(); inventory_.clear(); inventory2_.clear(); materials_.clear(); projectiles_.clear();
+    // 双人场景重开(R / 死亡重来)时 P2 的装备栏也回到战士初始装;单人场景下
+    // 这两个容器始终为空,不影响单人回放哈希。
+    if (twoPlayer_) {
+        equipment2_.clear();
+        equipment2_.push_back(Equipment{101, 0, {}});
+        equipment2_.push_back(Equipment{401, 0, {}});
+        applyEquipment(1);
+        hero2_.body.hp = std::min(std::max(hero2_.body.hp, 0), growth2_.maxHp());
+    }
     pet_ = {};
     heroLight_ = {}; lights_.clear();
     shakeTimer_ = 0; shakeY_ = 0; shakeHold_ = 0; shakeBaseCameraX_ = 0; shakeStartTick_ = 0;
@@ -379,8 +396,19 @@ unsigned SourceScene::nextRandom() {
 
 double SourceScene::randomUnit() { return double(nextRandom() >> 8) / 16777216.0; }
 
-void SourceScene::applyEquipment() {
+void SourceScene::applyEquipment(int owner) {
     // mrEquipDealer.dealPro: rootPro + addPro * enhance + random properties.
+    // 双人:P2 的装备栏独立计算,写回 hero2_ 与 growth2_,互不影响。
+    if (owner == 1 && twoPlayer_) {
+        const EquipStats stats = heroroad::equipmentStats(equipment2_);
+        hero2_.pAtt = stats[EquipStat::PAtt];
+        hero2_.pDef = stats[EquipStat::PDef];
+        hero2_.mAtt = stats[EquipStat::MAtt];
+        hero2_.mDef = stats[EquipStat::MDef];
+        growth2_.setEquipmentBonus(stats[EquipStat::Hp], stats[EquipStat::Mp]);
+        if (hero2_.body.hp > 0) { hero2_.body.hp = std::min(hero2_.body.hp, growth2_.maxHp()); }
+        return;
+    }
     const EquipStats stats = heroroad::equipmentStats(equipment_);
     hero_.pAtt = stats[EquipStat::PAtt];
     hero_.pDef = stats[EquipStat::PDef];
@@ -459,42 +487,51 @@ void SourceScene::addMaterial(int id, int count) {
     for (int i = 0; i < count && materials_.size() < 50; ++i) { materials_.push_back(id); }
 }
 
-bool SourceScene::addToInventory(const Equipment& item) {
-    // Knapsack.MAX_ITEMCAPACITY.
-    if (inventory_.size() >= 60 || !equipmentDefinition(item.id)) { return false; }
-    inventory_.push_back(item);
+bool SourceScene::addToInventory(const Equipment& item, int owner) {
+    // Knapsack.MAX_ITEMCAPACITY. 双人时 P2 有独立背包,容量同样 60。
+    std::vector<Equipment>& bag = (owner == 1 && twoPlayer_) ? inventory2_ : inventory_;
+    if (bag.size() >= 60 || !equipmentDefinition(item.id)) { return false; }
+    bag.push_back(item);
     return true;
 }
 
-bool SourceScene::equipInventory(std::size_t index) {
-    if (index >= inventory_.size()) { return false; }
-    const Equipment item = inventory_[index];
+bool SourceScene::equipInventory(std::size_t index, int owner) {
+    const bool second = owner == 1 && twoPlayer_;
+    std::vector<Equipment>& bag = second ? inventory2_ : inventory_;
+    std::vector<Equipment>& worn = second ? equipment2_ : equipment_;
+    if (index >= bag.size()) { return false; }
+    const Equipment item = bag[index];
     const auto isWeapon = [](int id) { return (id > 100 && id < 300) || (id > 500 && id < 700); };
     const auto isArmor = [](int id) { return (id > 300 && id < 500) || (id > 700 && id < 1000); };
     if (!isWeapon(item.id) && !isArmor(item.id)) { return false; }
     int slot = -1;
-    for (std::size_t i = 0; i < equipment_.size(); ++i) {
-        if (isWeapon(equipment_[i].id) == isWeapon(item.id) &&
-            isArmor(equipment_[i].id) == isArmor(item.id)) { slot = int(i); break; }
+    for (std::size_t i = 0; i < worn.size(); ++i) {
+        if (isWeapon(worn[i].id) == isWeapon(item.id) &&
+            isArmor(worn[i].id) == isArmor(item.id)) { slot = int(i); break; }
     }
-    inventory_.erase(inventory_.begin() + std::ptrdiff_t(index));
+    bag.erase(bag.begin() + std::ptrdiff_t(index));
     if (slot >= 0) {
-        const Equipment previous = equipment_[size_t(slot)];
-        equipment_[size_t(slot)] = item;
-        inventory_.push_back(previous);
+        const Equipment previous = worn[size_t(slot)];
+        worn[size_t(slot)] = item;
+        bag.push_back(previous);
     } else {
-        equipment_.push_back(item);
+        worn.push_back(item);
     }
-    applyEquipment();
-    hero_.body.hp = std::min(hero_.body.hp, growth_.maxHp());
-    hero_.mp = std::min(hero_.mp, growth_.maxMp());
+    applyEquipment(second ? 1 : 0);
+    if (second) {
+        if (hero2_.body.hp > 0) { hero2_.body.hp = std::min(hero2_.body.hp, growth2_.maxHp()); }
+    } else {
+        hero_.body.hp = std::min(hero_.body.hp, growth_.maxHp());
+        hero_.mp = std::min(hero_.mp, growth_.maxMp());
+    }
     return true;
 }
 
-EnhanceResult SourceScene::enhanceInventory(std::size_t index, const EnhanceRequest& request) {
+EnhanceResult SourceScene::enhanceInventory(std::size_t index, const EnhanceRequest& request, int owner) {
     EnhanceResult result;
-    if (index >= inventory_.size()) { return result; }
-    Equipment& item = inventory_[index];
+    std::vector<Equipment>& bag = (owner == 1 && twoPlayer_) ? inventory2_ : inventory_;
+    if (index >= bag.size()) { return result; }
+    Equipment& item = bag[index];
     const int matchingId = equipmentGemKind(item.id);
     const int wrongId = equipmentWrongGemKind(item.id);
     const int matching = materialCount(matchingId);
@@ -531,7 +568,7 @@ EnhanceResult SourceScene::enhanceInventory(std::size_t index, const EnhanceRequ
         if (request.wrongGem) { consume(wrongId, 1); }
         if (request.wishGem) { consume(2005, 1); }
     }
-    if (result.destroyed) { inventory_.erase(inventory_.begin() + std::ptrdiff_t(index)); }
+    if (result.destroyed) { bag.erase(bag.begin() + std::ptrdiff_t(index)); }
     return result;
 }
 
@@ -646,11 +683,19 @@ void SourceScene::collectNearby() {
             case SourceItemKind::MpSmall: giveMp(20); break;
             case SourceItemKind::MpMedium: giveMp(50); break;
             case SourceItemKind::MpBig: giveMp(100); break;
-            case SourceItemKind::ExpSmall: giveExperience(20); addHero2Experience(10); break;
-            case SourceItemKind::ExpMedium: giveExperience(100); addHero2Experience(50); break;
-            case SourceItemKind::ExpBig: giveExperience(500); addHero2Experience(250); break;
+            // 反编译 itemexp.doThisEffect(param1=getter):经验只给拾取的角色,
+            // 不共享。谁先碰到谁得到(getItem 由各角色自己的 getitem 指令触发)。
+            case SourceItemKind::ExpSmall:
+                if (byHero2) { addHero2Experience(20); } else { giveExperience(20); }
+                break;
+            case SourceItemKind::ExpMedium:
+                if (byHero2) { addHero2Experience(100); } else { giveExperience(100); }
+                break;
+            case SourceItemKind::ExpBig:
+                if (byHero2) { addHero2Experience(500); } else { giveExperience(500); }
+                break;
             case SourceItemKind::Material: materials_.push_back(item.id); break;
-            case SourceItemKind::Equipment: addToInventory(item.equip); break;
+            case SourceItemKind::Equipment: addToInventory(item.equip, byHero2 ? 1 : 0); break;
         }
     }
 }
@@ -715,10 +760,15 @@ void SourceScene::dealHit() {
     if (hero_.hitTicks <= 0) { return; }
     if (campaign_) {
         for (auto& enemy : enemies_) {
-            if (hitEnemy(enemy.actor, &enemy.acquired) && pet_.active && pet_.targetEnemy == 0) {
-                // allrole.dealHit forwards the hero's target to a pet that has
-                // none (mainrole.changTar also forwards through myPet).
-                pet_.targetEnemy = enemy.id;
+            const bool hit = hitEnemy(enemy.actor, &enemy.acquired);
+            if (hit) {
+                // allrole.dealHit: tarArray[i].changTar(this) — P1 命中即成为击杀者。
+                enemy.killer = 1;
+                if (pet_.active && pet_.targetEnemy == 0) {
+                    // allrole.dealHit forwards the hero's target to a pet that has
+                    // none (mainrole.changTar also forwards through myPet).
+                    pet_.targetEnemy = enemy.id;
+                }
             }
         }
     } else { hitEnemy(target_, nullptr); }
@@ -858,7 +908,12 @@ void SourceScene::tickProjectiles() {
             if (hitHeroWithProjectile(projectile) || hitPetWithProjectile(projectile)) { consumed = true; }
         } else if (campaign_) {
             for (auto& enemy : enemies_) {
-                if (hitWithProjectile(enemy.actor, &enemy.acquired, projectile)) { consumed = true; break; }
+                // 击杀归属:技能/弹道命中即 changTar 到施法者(owner 0=P1,1=宠物)。
+                if (hitWithProjectile(enemy.actor, &enemy.acquired, projectile)) {
+                    enemy.killer = 1;
+                    consumed = true;
+                    break;
+                }
             }
         } else if (hitWithProjectile(target_, nullptr, projectile)) { consumed = true; }
         if (projectile.kind == 1) {
@@ -941,7 +996,29 @@ void SourceScene::animate(SourceActor& actor, bool isHero) {
         actor.action >= SourceAction::Attack1 && actor.action <= SourceAction::Skill2 ? ActorState::Attack :
         !actor.body.grounded ? actor.body.vy < 0 ? ActorState::Jump : ActorState::Fall :
         actor.body.vx ? ActorState::Run : ActorState::Idle;
-    if (!isHero) { return; }
+    if (!isHero) {
+        // P2(第二主角)共用战士帧表:只更新帧索引,不触发 P1 专属的音效/
+        // 命中框/光照副作用——P2 的命中判定由 tickSecondHero 独立实现。
+        if (&actor == &hero2_ && actor.body.hp > 0) {
+            switch (actor.action) {
+                case SourceAction::Wait: actor.spriteFrame = phase / 4 % 4; break;
+                case SourceAction::Walk: actor.spriteFrame = 4 + phase / 4 % 4; break;
+                case SourceAction::Run: actor.spriteFrame = 4 + phase / 2 % 4; break;
+                case SourceAction::Jump: actor.spriteFrame = 8; break;
+                case SourceAction::Hurt: actor.spriteFrame = 11; break;
+                case SourceAction::Attack1:
+                    if (phase == 0) { actor.spriteFrame = 12; }
+                    else if (phase == 2) { actor.spriteFrame = 13; }
+                    break;
+                case SourceAction::JumpAttack:
+                    if (phase == 0) { actor.spriteFrame = 16; }
+                    else if (phase == 2) { actor.spriteFrame = 17; }
+                    break;
+                default: break;
+            }
+        }
+        return;
+    }
     // mainrole1 adds its swing sound at phase 2; mainrole2 waits for staff
     // contact at phase 4 (3 for jumpattack, 6 for attack4). Emitting from the
     // gameplay tick keeps the audio layer from probing action phases.
@@ -1444,7 +1521,8 @@ void SourceScene::tickSecondHero(const InputFrame& input) {
     if (hero2_.hitTicks > 0) {
         if (campaign_) {
             for (auto& enemy : enemies_) {
-                hitEnemyWithP2(enemy.actor, &enemy.acquired);
+                // changTar: P2 命中后成为该敌人的击杀者(经验归它)。
+                if (hitEnemyWithP2(enemy.actor, &enemy.acquired)) { enemy.killer = 2; }
             }
         } else { hitEnemyWithP2(target_, nullptr); }
         --hero2_.hitTicks;
@@ -1637,12 +1715,8 @@ void SourceScene::tickCampaign() {
             if (enemy.action != SourceAction::Dead) {
                 setAction(enemy, SourceAction::Dead, 25, true);
                 dropItem(entry);
-                // leftExp is unconditional; a passive l1 still grants its exp.
-                giveExperience(profile.exp);
-                // fightMain.giveExp hands the pet the same amount.
-                givePetExperience(profile.exp);
-                // 鍙屼汉:鍑绘潃缁忛獙鐢?P1 涓?P2 瀵瑰崐鍏变韩;P2 鐙珛鎴愰暱銆?
-                if (twoPlayer_ && profile.exp > 0) { addHero2Experience(profile.exp / 2); }
+                // leftExp 把经验交给 curTar(最后一个命中者);双人时不共享。
+                grantKillExperience(entry, profile.exp);
             }
         } else if (enemy.lockTicks <= 0) {
             // 鍙屼汉:鏀诲嚮/杩借釜鏈€杩戠殑涓昏(P2 瀛樻椿鏃跺彲鑳芥瘮 P1 鏇磋繎)銆?
@@ -1945,6 +2019,9 @@ void SourceScene::petDealHit() {
         enemy.actor.stopKnockbackOnFloor = true;
         // petrole.setHitObj omits the light argument (lh1).
         addHitLight(pet_.frozenHit, hurt, 1, enemy.actor.body.facing, damage, SourceWordStyle::W1);
+        // 宠物是 P1 一方的攻击:命中即把击杀归属记到 P1(allrole.changTar 走
+        // mainrole 的宠物转发,击杀经验最终由 P1 获得)。
+        enemy.killer = 1;
         any = true;
     }
     if (any) {
@@ -2447,8 +2524,9 @@ void SourceScene::bossFrames(SourceEnemy& entry) {
                     enemy.spriteFrame = 10 + std::min(6, phase / 2);
                     bossDrop(entry);
                     if (phase == 0) {
-                        giveExperience(profile.expGranted);
-                        givePetExperience(profile.expGranted);
+                        // leftExp:经验只给击杀者(见 grantKillExperience)。
+
+                        grantKillExperience(entry, profile.expGranted);
                     }
                     break;
                 default: enemy.spriteFrame = 0; break;
@@ -2577,8 +2655,9 @@ void SourceScene::bossFrames(SourceEnemy& entry) {
                     enemy.spriteFrame = 23 + std::min(7, phase / 2);
                     bossDrop(entry);
                     if (phase == 0) {
-                        giveExperience(profile.expGranted);
-                        givePetExperience(profile.expGranted);
+                        // leftExp:经验只给击杀者(见 grantKillExperience)。
+
+                        grantKillExperience(entry, profile.expGranted);
                     }
                     break;
                 default: enemy.spriteFrame = 0; break;
@@ -2946,6 +3025,34 @@ void SourceScene::givePetExperience(int amount) {
     syncPetRecord();
 }
 
+void SourceScene::markKiller(SourceEnemy& entry, int who, SourceActor* actor) {
+    // 反编译 allrole.changTar:命中方成为敌人的 curTar。who 省略时按 actor
+    // 指针反查;双人里 P2 是独立主角,单人时不可能成为击杀者。
+    if (who == 1 || who == 2) { entry.killer = who; return; }
+    if (!actor) { return; }
+    if (&entry.actor == actor) { return; }
+    if (actor == &hero_) { entry.killer = 1; }
+    else if (actor == &hero2_) { entry.killer = twoPlayer_ ? 2 : 1; }
+}
+
+void SourceScene::grantKillExperience(SourceEnemy& entry, int exp) {
+    // 反编译 fightMain.giveExp(exp, curTar):经验只给 curTar,以及 curTar 的
+    // myPet / myMaster。双人时两位主角经验不共享——谁击杀谁得。
+    // killer 未标记(被动敌人被脚本杀死)时按老逻辑给 P1,与单人一致。
+    // 注:原版 giveExp 还会加 floor(combShow.hitNum/5) 连击加成,本移植版
+    // 一直未实现,这里保持一致以免改变已有单人回放金标准。
+    if (exp <= 0) { return; }
+    const int amount = exp;
+    if (entry.killer == 2 && twoPlayer_) {
+        addHero2Experience(amount);
+    } else {
+        giveExperience(amount);
+        // P1 的宠物属于 P1 一方,击杀经验与 P1 同步发放。
+        givePetExperience(amount);
+    }
+    entry.killer = 0;
+}
+
 bool SourceScene::addPet(const Pet& pet) {
     const PetForm* form = findPetForm(pet.id);
     if (!form || pet.level < 1 || pet.level > kPetMaxLevel || pet.exp < 0) { return false; }
@@ -3112,6 +3219,9 @@ void snapEnemy(Sink& sink, T&& entry) {
     snap(sink, entry.storedPower); snap(sink, entry.storedMultipleTenths); snap(sink, entry.storedMagic);
     snap(sink, entry.helpEnemy);
     snap(sink, entry.tarKind);
+    // 击杀归属(反编译 curTar/leftExp):双人时决定经验给谁,必须进快照与哈希,
+    // 否则回滚后击杀者可能错位。单人此字段恒为 0/1,不影响单人回放。
+    snap(sink, entry.killer);
 }
 
 template <typename Sink, typename T>
@@ -3206,7 +3316,8 @@ void snapSequence(Sink& sink, std::vector<T>& container, Fn element) {
 // 蹇収榄旀暟/鐗堟湰:鏍煎紡鍙樻洿鏃堕€掑鐗堟湰鍙?鏃у揩鐓т細琚?applySnapshot 鎷掔粷銆?
 namespace {
 constexpr std::uint32_t kSnapshotMagic = 0x4B534852u; // 'HRSK'
-constexpr std::uint32_t kSnapshotVersion = 1;
+// 版本 2:新增 P2 的装备栏/背包(equipment2_/inventory2_)序列化。
+constexpr std::uint32_t kSnapshotVersion = 2;
 
 // 鍐欏叆/璇诲彇鍏辩敤鐨勪竴娈电姸鎬佸簭鍒椼€傛ā鏉夸繚璇佷袱渚у瓧娈甸『搴忓畬鍏ㄤ竴鑷淬€?
 template <typename Sink>
@@ -3221,6 +3332,7 @@ void snapSceneCore(Sink& sink,
                    std::vector<SourceEnemy>& enemies, int& enemySerial,
                    std::vector<SourceItem>& items, std::vector<SourceProjectile>& projectiles,
                    std::vector<Equipment>& equipment, std::vector<Equipment>& inventory,
+                   std::vector<Equipment>& equipment2, std::vector<Equipment>& inventory2,
                    std::vector<int>& materials, std::vector<Pet>& pets, int& activePet,
                    SourcePet& pet, std::vector<int>& foot) {
     snapActor(sink, hero);
@@ -3260,6 +3372,9 @@ void snapSceneCore(Sink& sink,
     snapSequence(sink, projectiles, [](auto& s, auto& p) { snapProjectile(s, p); });
     snapSequence(sink, equipment, [](auto& s, auto& item) { snapEquipment(s, item); });
     snapSequence(sink, inventory, [](auto& s, auto& item) { snapEquipment(s, item); });
+    // 双人:P2 的装备栏/背包也进快照,否则回滚/纠偏后 P2 的装备会退回初始值。
+    snapSequence(sink, equipment2, [](auto& s, auto& item) { snapEquipment(s, item); });
+    snapSequence(sink, inventory2, [](auto& s, auto& item) { snapEquipment(s, item); });
 
     std::uint32_t materialCount = std::uint32_t(materials.size());
     snap(sink, materialCount);
@@ -3304,6 +3419,7 @@ void SourceScene::captureSnapshot(std::vector<std::uint8_t>& out) const {
                   self.heroLight_, self.lights_, self.shakeTimer_, self.shakeY_, self.shakeHold_,
                   self.shakeBaseCameraX_, self.shakeStartTick_, self.waves_, self.enemies_,
                   self.enemySerial_, self.items_, self.projectiles_, self.equipment_, self.inventory_,
+                  self.equipment2_, self.inventory2_,
                   self.materials_, self.pets_, self.activePet_, self.pet_, foot);
     out = writer.take();
 }
@@ -3319,9 +3435,13 @@ bool SourceScene::applySnapshot(const std::vector<std::uint8_t>& bytes) {
                   reviveTicks_, ticks_, random_, hits_, cleared_, heroOver_, defeated_, cameraX_,
                   winFrames_, heroLight_, lights_, shakeTimer_, shakeY_, shakeHold_,
                   shakeBaseCameraX_, shakeStartTick_, waves_, enemies_, enemySerial_, items_,
-                  projectiles_, equipment_, inventory_, materials_, pets_, activePet_, pet_, foot);
+                  projectiles_, equipment_, inventory_, equipment2_, inventory2_,
+                  materials_, pets_, activePet_, pet_, foot);
     if (!reader.ok() || !reader.atEnd()) { return false; }
     twoPlayer_ = twoPlayer;
+    // 快照里恢复的是装备栏本身;hero2_ 的攻击力/最大 HP 是装备加成的派生值,
+    // 必须重算一次,否则回滚后 P2 的数值会停留在旧装备上。
+    if (twoPlayer_) { applyEquipment(1); }
     if (!level_.restoreFootState(foot)) { return false; }
     return true;
 }
@@ -3350,6 +3470,20 @@ std::uint64_t SourceScene::coopStateHash() const {
                       growth2_.level(), growth2_.experience(), reviveTicks_}) {
         add(static_cast<std::uint32_t>(value));
     }
+    // P2 的装备/背包也必须计入:它们改变 hero2_ 的攻击力与最大 HP,是后续 tick
+    // 的输入;只折叠 actor 快照字段的话,两端背包分歧要等下次伤害结算才暴露。
+    const auto addItem = [&add](const Equipment& item) {
+        add(static_cast<std::uint32_t>(item.id));
+        add(static_cast<std::uint32_t>(item.enhance));
+        for (EquipStat stat : item.randomProps) { add(static_cast<std::uint32_t>(int(stat))); }
+    };
+    add(static_cast<std::uint32_t>(equipment2_.size()));
+    for (const auto& item : equipment2_) { addItem(item); }
+    add(static_cast<std::uint32_t>(inventory2_.size()));
+    for (const auto& item : inventory2_) { addItem(item); }
+    // 击杀归属只影响双人经验发放,不进单人 stateHash(否则 7200-tick 金标准
+    // 哈希会变),在这里单独折叠,保证联机两端 curTar 分歧也能被哈希发现。
+    for (const auto& enemy : enemies_) { add(static_cast<std::uint32_t>(enemy.killer)); }
     return hash;
 }
 
