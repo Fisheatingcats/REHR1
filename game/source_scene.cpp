@@ -1,4 +1,5 @@
 #include "game/source_scene.hpp"
+#include "game/net_types.hpp"
 #include "game/level_data.hpp"
 #include "game/tip_frames.hpp"
 
@@ -183,6 +184,25 @@ constexpr const BossProfile& bossProfileFor(int index) {
 
 SourceScene::SourceScene(const SourceLevel& level, bool campaign, bool mage) :
     level_(level), campaign_(campaign && levelWaveSet(level.id()).count > 0), mage_(mage) { reset(); }
+
+void SourceScene::setCoop(bool enabled) {
+    // 双人模式一次启用,不可关闭。创建 P2 为战士模板:起点在 P1 右侧,独立血量
+    // 120(战士初始 150 偏强,双人首版用 120 更接近平衡),朝左面对 P1。
+    if (twoPlayer_ == enabled) { return; }
+    twoPlayer_ = enabled;
+    if (!enabled) { return; }
+    hero2_ = {};
+    hero2_.body.box = {level_.spawnX() + 50 - 15, level_.spawnY() - 70, 30, 70};
+    hero2_.body.hp = 120;
+    hero2_.body.facing = -1;
+    // 基础战士属性(参考 mainrole1 初始):物理攻击/防御取低值,无 MP。
+    hero2_.pAtt = 10; hero2_.pDef = 0; hero2_.mAtt = 0; hero2_.mDef = 0;
+    hero2_.hitPower = 10;
+    hero2_.mp = 0;
+    hero2_.protectTicks = 20; // 与主英雄一致的无敌窗口
+    hero2_.hitLeft = -15; hero2_.hitRight = 15;
+    hero2_.hitTop = -70; hero2_.hitBottom = -10;
+}
 
 void SourceScene::reset() {
     hero_ = {}; target_ = {};
@@ -1246,6 +1266,135 @@ void SourceScene::tick(const InputFrame& input) {
         move(target_);
         animate(target_, false);
     }
+}
+
+void SourceScene::tickCoop(const PlayerInputs& inputs) {
+    // 双人模式:先按单人的完整路径推进 P1(输入 inputs[0]),再推进 P2(inputs[1])。
+    // P2 使用与 P1 相同的战士移动/攻击子集,但独立血量、朝向、动作与成长。
+    // 单人模式(twoPlayer_ == false)沿用旧签名,保证 7200-tick 回放哈希不变。
+    tick(inputs[0]);
+    if (!twoPlayer_) { return; }
+    if (defeated_) { return; } // gameOver 后 P2 同样不再推进
+    // P2 存活且可操作:移动、跳跃、普攻。技能/消耗 MP 在双人首版不启用。
+    if (!advanceBlock(hero2_)) { return; }
+    const InputFrame& input = inputs[1];
+    if (hero2_.body.invulnerableTicks > 0) { --hero2_.body.invulnerableTicks; }
+    if (hero2_.body.hp <= 0) {
+        // 死亡:仍走物理与死亡动画,但不接受移动命令。
+        if (hero2_.lockTicks <= 0) { hero2_.body.vx = 0; }
+        move(hero2_);
+        animate(hero2_, false);
+        return;
+    }
+    const bool attack = input.attackHeld || input.attackPressed;
+    const bool jump = input.jumpHeld || input.jumpPressed;
+    const int command = attack ? 1 : jump ? (input.down ? 6 : 2) : input.down ? 5 :
+                        input.left != input.right ? (input.left ? 3 : 4) : 0;
+    if (command != hero2_.command) {
+        hero2_.command = command;
+        if (command == 1) {
+            if (!hero2_.body.grounded) {
+                setAction(hero2_, SourceAction::JumpAttack, 5);
+            } else {
+                const auto action = SourceAction::Attack1; // 双人首版:普通攻击
+                if (setAction(hero2_, action, 7)) {
+                    hero2_.comboCount = hero2_.comboTicks > 0 ? (hero2_.comboCount + 1) % 4 : 0;
+                    hero2_.comboTicks = 20;
+                }
+            }
+        } else if (command == 2 && hero2_.lockTicks <= 0 && (hero2_.body.grounded || hero2_.climbing)) {
+            hero2_.body.vy = -30; hero2_.body.grounded = false; hero2_.climbing = false;
+        } else if (command == 3 || command == 4) {
+            if (hero2_.body.grounded && hero2_.lockTicks <= 0) {
+                const int direction = command == 3 ? -1 : 1;
+                if (hero2_.moveTimer > 0 && hero2_.moveDirect == direction) { ++hero2_.moveNum; }
+                else { hero2_.moveNum = 0; }
+                hero2_.moveTimer = 10;
+                hero2_.moveDirect = direction;
+            }
+        }
+    }
+    if (hero2_.body.hp > 0 && hero2_.lockTicks <= 0) {
+        const int speed = hero2_.moveNum > 0 ? 10 : 5;
+        hero2_.body.vx = (int(input.right) - int(input.left)) * speed;
+        if (hero2_.body.vx) { hero2_.body.facing = hero2_.body.vx > 0 ? 1 : -1; }
+        const int direction = int(input.down) - int(input.up);
+        if (direction) {
+            if (level_.canClimb(feetX(hero2_) + hero2_.body.vx, feetY(hero2_) + direction * 3)) {
+                hero2_.climbing = true; hero2_.body.grounded = false;
+            } else if (hero2_.climbing) {
+                hero2_.climbing = false;
+                if (direction < 0) { hero2_.body.box.y -= 5; }
+            }
+        }
+        if (hero2_.climbing) { hero2_.body.vy = direction * 3; }
+    }
+    move(hero2_);
+    animate(hero2_, false);
+    // P2 的普攻命中框:战士攻击1 在 phase 2 建立命中区间(与 P1 的
+    // animate(...,true) 分支一致,但独立实现以避免改动单人行进的哈希)。
+    if (hero2_.action == SourceAction::Attack1 && hero2_.displayPhase == 2) {
+        hero2_.frozenHit = {feetX(hero2_) + (hero2_.body.facing > 0 ? 0 : -100),
+                            feetY(hero2_) - 40, 100, 30};
+        hero2_.hitTicks = 3;
+        hero2_.hitPower = hero2_.pAtt;
+        hero2_.hitMagic = false;
+        hero2_.hitLight = 3; // 与 mainrole1 一致:lh3
+        hero2_.damageNumerator = 2;
+        hero2_.knockbackX = 0; hero2_.knockbackY = 0;
+        hero2_.hitCenter = feetX(hero2_);
+    }
+    --hero2_.comboTicks;
+    if (hero2_.moveTimer > 0) { --hero2_.moveTimer; }
+    // P2 的普攻命中敌人:复用 dealHit 前的命中判定,但以 P2 为攻击方。
+    if (hero2_.hitTicks > 0) {
+        if (campaign_) {
+            for (auto& enemy : enemies_) {
+                hitEnemyWithP2(enemy.actor, &enemy.acquired);
+            }
+        } else { hitEnemyWithP2(target_, nullptr); }
+        --hero2_.hitTicks;
+    }
+    // 摄像机:双人跟随两主角的中点,限制最大间距。战斗仍以 P1 所在区域锁定。
+    if (campaign_) {
+        const int minX = std::min(feetX(hero_), feetX(hero2_));
+        const int maxX = std::max(feetX(hero_), feetX(hero2_));
+        const int midX = (minX + maxX) / 2;
+        int screenX = midX - cameraX_;
+        if (screenX < 300) { cameraX_ += std::max(-10, screenX - 300); }
+        else if (screenX > 660) { cameraX_ += std::min(10, screenX - 660); }
+        // 限制两主角水平间距不超过一个舞台宽(防一人出屏)。
+        if (maxX - minX > kStageWidth - 96) {
+            const int overflow = (maxX - minX) - (kStageWidth - 96);
+            hero2_.body.box.x -= overflow * (feetX(hero2_) > feetX(hero_) ? 1 : -1) / 2;
+            hero2_.body.box.x = std::max(0, std::min(level_.pixelWidth() - hero2_.body.box.w, hero2_.body.box.x));
+        }
+    }
+}
+
+bool SourceScene::hitEnemyWithP2(SourceActor& target, bool* acquired) {
+    const Rect hurt = hurtRect(target);
+    if (target.body.hp > 0 && target.body.invulnerableTicks == 0 && sourceOverlap(hero2_.frozenHit, hurt)) {
+        random_ ^= random_ << 13; random_ ^= random_ >> 17; random_ ^= random_ << 5;
+        const double uniform = double(random_ >> 8) / 16777216.0;
+        // 与 hitEnemy 相同的 allrole.beHit 公式,P2 用战士模板的物理攻击。
+        const int defense = hero2_.hitMagic ? target.mDef : target.pDef;
+        const int damage = std::max(1, int((hero2_.hitPower - defense) * (hero2_.damageNumerator / 2.0) * (uniform + 10.0) / 10.0));
+        target.body.hp = std::max(0, target.body.hp - damage);
+        target.body.invulnerableTicks = target.protectTicks;
+        target.blockTicks = 3;
+        setAction(target, SourceAction::Hurt, target.hurtActionTicks, true);
+        if (hero2_.knockbackY < 0) { target.body.vy = hero2_.knockbackY; target.body.grounded = false; }
+        target.body.vx = feetX(target) >= hero2_.hitCenter ? hero2_.knockbackX : -hero2_.knockbackX;
+        target.stopKnockbackOnFloor = true;
+        addHitLight(hero2_.frozenHit, hurt, hero2_.hitLight, target.body.facing, damage, SourceWordStyle::W1);
+        if (acquired) { *acquired = true; }
+        hero2_.blockTicks = 3;
+        ++hits_;
+        emit(SourceEventType::Hit, 0, hero2_.hitLight);
+        return true;
+    }
+    return false;
 }
 
 void SourceScene::tickCampaign() {

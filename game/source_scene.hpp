@@ -1,6 +1,7 @@
 #pragma once
 
 #include "game/battle.hpp"
+#include "game/net_types.hpp"
 #include "game/equipment.hpp"
 #include "game/level.hpp"
 #include "game/level1_waves.hpp"
@@ -190,8 +191,17 @@ public:
     explicit SourceScene(const SourceLevel& level, bool campaign = false, bool mage = false);
     void reset();
     void tick(const InputFrame& input);
+    // 本地双人:两位玩家的输入同时喂给同一个场景;P1 走单人的完整路径,P2 走
+    // 轻量战士路径。用独立函数名避免与 tick(InputFrame) 的 {}-初始化二义。
+    void tickCoop(const PlayerInputs& inputs);
     const SourceActor& hero() const { return hero_; }
     const SourceActor& target() const { return target_; }
+    // 双人模式的第二主角(仅双人模式有效;单人时 hp 为 0)。P2 为战士模板,
+    // 使用独立成长与血量,与 P1 共享敌人/掉落/摄像机。
+    const SourceActor& hero2() const { return hero2_; }
+    bool coop() const { return twoPlayer_; }
+    // 在场景已加载后启用双人模式(创建 hero2_ 并置位)。只能单向开启。
+    void setCoop(bool enabled);
     bool campaign() const { return campaign_; }
     const std::vector<SourceEnemy>& enemies() const { return enemies_; }
     // The boss named by gameDate.bossName ("b1"); fightMain.dealBossBar reads
@@ -312,6 +322,9 @@ private:
     void applyEquipment();
     void emit(SourceEventType type, int id = 0, int light = 1) { events_.push_back(SourceEvent{type, id, light}); }
     void dealHit();
+    // 双人 P2 的普攻命中判定,与 hitEnemy 相同的伤害公式,但以 hero2_ 为攻击方
+    // 且不回复 MP。独立实现以免改动单人行进的 RNG 序列与哈希。
+    bool hitEnemyWithP2(SourceActor& target, bool* acquired);
     void tickCampaign();
     void spawnProjectile();
     void spawnTarProjectile();
@@ -371,6 +384,10 @@ private:
     double randomUnit();
     SourceLevel level_;
     SourceActor hero_, target_;
+    // 双人第二主角(战士模板)。单人模式下不参与 tick,body.hp 恒为 0,不进入
+    // stateHash,因此双人引用完全不影响单人回放哈希。
+    SourceActor hero2_;
+    bool twoPlayer_ = false;
     std::uint32_t ticks_ = 0, random_ = 0x594f4e47;
     int hits_ = 0;
     bool campaign_ = false, mage_ = false, cleared_ = false;

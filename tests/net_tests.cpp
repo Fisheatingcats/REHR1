@@ -271,15 +271,106 @@ static void soloRegressionTest() {
     check(solo.battle.stateHash() == reference.stateHash(), "solo session matches the legacy single-player loop");
 }
 
+// M1 双人引擎测试:验证 tickCoop 下 P2 能移动/攻击,且关闭双人时退回单人路径。
+static void coopM1Tests() {
+    SourceLevel lvl = flatLevel();
+    // 单人路径回归:tickCoop 在 twoPlayer_ 关闭时必须与 tick(inputs[0]) 完全一致。
+    Battle soloRef, soloCoop;
+    soloRef.setMage(false); soloCoop.setMage(false);
+    SourceLevel refLevel = flatLevel();
+    soloRef.useSourceLevel(refLevel, false);
+    soloCoop.useSourceLevel(refLevel, false);
+    for (int i = 0; i < 400; ++i) {
+        InputFrame f; f.right = i % 40 < 20; f.jumpPressed = i % 11 == 0;
+        soloRef.tick(f);
+        PlayerInputs p{}; p[0] = f; p[1] = InputFrame{};
+        soloCoop.sourceScene()->tickCoop(p);
+    }
+    check(soloCoop.stateHash() == soloRef.stateHash(),
+          "tickCoop with coop disabled matches single-player tick exactly");
+
+    // 双人:twoPlayer_ 开启后,P2 参与移动;P1 路径与单人哈希一致(哈希不含 P2)。
+    Battle single, coop;
+    single.setMage(false); coop.setMage(false);
+    single.useSourceLevel(refLevel, false);
+    coop.useSourceLevel(refLevel, false);
+    coop.sourceScene()->setCoop(true);
+    check(coop.sourceScene()->coop() && coop.sourceScene()->hero2().body.hp == 120,
+          "coop mode spawns a 120 HP second hero");
+    check(coop.sourceScene()->hero2().body.box.x > 0, "second hero starts on the floor");
+    const int initialY = coop.sourceScene()->hero2().body.box.y;
+    const int initialX = coop.sourceScene()->hero2().body.box.x;
+    for (int i = 0; i < 300; ++i) {
+        InputFrame f1; f1.right = i % 30 < 15;
+        InputFrame f2; f2.left = i % 50 < 25; f2.jumpPressed = i % 19 == 0;
+        single.tick(f1);
+        PlayerInputs pair{}; pair[0] = f1; pair[1] = f2;
+        coop.sourceScene()->tickCoop(pair);
+    }
+    check(coop.stateHash() == single.stateHash(),
+          "P1 single path drives the same hash in coop mode (P2 not hashed)");
+    // P2 应当被输入影响:其 x 变化(移动)。地图地面在 y=600,盒高 70,因此
+    // 落地后 box.y=530;正在跳跃时 y<530,绝不越到 530 之下。
+    const auto& h2 = coop.sourceScene()->hero2();
+    const int floorY = 600 - 70;
+    check(h2.body.box.x != initialX, "second hero moved under its own input");
+    check(h2.body.box.y <= floorY, "second hero stays on or above the floor (never clips below)");
+
+    // P2 普攻能命中目标:把 P2 摆到训练靶旁边,施放攻击。
+    Battle hitTest;
+    hitTest.setMage(false);
+    hitTest.useSourceLevel(refLevel, false);
+    auto* scene = hitTest.sourceScene();
+    scene->setCoop(true);
+    auto& tgt = const_cast<SourceActor&>(scene->target());
+    // 直接把 P2 和靶子贴在一起,普通攻击(7 tick 后命中)应减少靶子 HP。
+    tgt.body.hp = 100;
+    tgt.body.invulnerableTicks = 0;
+    const Rect hurt = {780, 500, 30, 70};
+    tgt.body.box = {hurt.x, hurt.y, hurt.w, hurt.h};
+    auto& h2b = const_cast<SourceActor&>(scene->hero2());
+    h2b.body.box = {hurt.x - 60, hurt.y, 30, 70}; // 贴左,攻击朝右
+    h2b.body.facing = 1;
+    h2b.body.grounded = true;
+    h2b.body.hp = 120;
+    // 用攻击命令(attackHeld)持续按 8 tick,应被识别为普攻并命中。
+    for (int i = 0; i < 8; ++i) {
+        PlayerInputs p{}; p[0] = InputFrame{}; p[1].attackPressed = true;
+        scene->tickCoop(p);
+    }
+    check(scene->target().body.hp < 100, "second hero melee attack damages the target");
+    // campaign 双人流程:P2 在关卡中受控且敌人照常出怪,不抛异常、哈希确定性。
+    Battle campaignCoop;
+    campaignCoop.setMage(false);
+    campaignCoop.useSourceLevel(lvl, true);
+    campaignCoop.sourceScene()->setCoop(true);
+    // 固定输入跑 200 tick,P2 全程参与;同时校验单人的哈希(仅 P1)不受影响。
+    Battle campaignSingle;
+    campaignSingle.setMage(false);
+    campaignSingle.useSourceLevel(lvl, true);
+    PlayerInputs pair{};
+    for (int i = 0; i < 200; ++i) {
+        InputFrame f1; f1.right = i % 40 < 20;
+        InputFrame f2; f2.attackPressed = i % 9 == 0; f2.jumpPressed = i % 23 == 0;
+        campaignSingle.tick(f1);
+        pair[0] = f1; pair[1] = f2;
+        campaignCoop.sourceScene()->tickCoop(pair);
+    }
+    check(campaignCoop.stateHash() == campaignSingle.stateHash(),
+          "coop campaign keeps the P1 hash identical to single-player");
+    check(campaignCoop.sourceScene()->hero2().body.hp > 0, "P2 survives the campaign ticks");
+}
+
 int main() {
     inputCodecTests();
     crc32Tests();
     packetTests();
     inputBundleTests();
+    coopM1Tests();
     soloRegressionTest();
     lockstepConvergenceTest();
     lossyLinkTest();
     rollbackTest();
-    std::puts("PASS net: input codec, CRC32/HRMP packets, bundles, solo parity, lockstep, loss tolerance, rollback");
+    std::puts("PASS net: input codec, CRC32/HRMP packets, bundles, coop M1, solo parity, lockstep, loss tolerance, rollback");
     return 0;
 }

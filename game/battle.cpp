@@ -60,6 +60,12 @@ int Battle::worldWidth() const { return source_ ? source_->level().pixelWidth() 
 int Battle::worldHeight() const { return source_ ? source_->level().pixelHeight() : kStageHeight; }
 int Battle::playerMaxHp() const { return source_ ? source_->growth().maxHp() : 100; }
 
+void Battle::tickCoop(const PlayerInputs& inputs) {
+    if (source_) { source_->tickCoop(inputs); return; }
+    // fallback: 非 source 场景(sdl_main 前置预览)退化为单输入。
+    tick(inputs[0]);
+}
+
 void Battle::reset() {
     if (source_) { source_->reset(); return; }
     player_ = {};

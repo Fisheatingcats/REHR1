@@ -1,5 +1,6 @@
 #pragma once
 
+#include "game/net_types.hpp"
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -8,30 +9,6 @@ namespace heroroad {
 class SourceScene;
 class SourceLevel;
 enum class SourceItemKind;
-
-// Original SWF cadence is confirmed as 24 FPS. Rules below are prototype rules,
-// not a claim that original collision, damage or animation has been recovered.
-constexpr int kLogicHz = 24;
-constexpr int kStageWidth = 960;
-constexpr int kStageHeight = 600;
-constexpr int kWorldWidth = 1920;
-
-struct InputFrame {
-    bool left = false;
-    bool right = false;
-    bool jumpPressed = false;
-    bool attackPressed = false;
-    bool jumpHeld = false;
-    bool attackHeld = false;
-    bool up = false;
-    bool down = false;
-    // keyArr[6] runskill plus keyArr[7..10] fastSkill("1".."4") in fightMain.as.
-    bool skillHeld = false;
-    bool fast1 = false;
-    bool fast2 = false;
-    bool fast3 = false;
-    bool fast4 = false;
-};
 
 struct Rect {
     int x = 0, y = 0, w = 0, h = 0;
@@ -69,6 +46,8 @@ public:
     void setMage(bool mage) { mage_ = mage; }
     bool mage() const { return mage_; }
     void tick(const InputFrame& input);
+    // 本地双人:两位玩家输入同时喂给场景。转发到 SourceScene::tickCoop。
+    void tickCoop(const PlayerInputs& inputs);
     void reset();
     const Actor& player() const;
     const Actor& enemy() const;

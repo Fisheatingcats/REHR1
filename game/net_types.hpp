@@ -8,12 +8,34 @@
 // 本文件是纯 C++(无 socket、无 SDL),因此既能在 Switch 上用 -fno-rtti
 // -fno-exceptions 编译,也能在 PC 核心测试目标里做单元测试。
 
-#include "game/battle.hpp"
-
 #include <array>
 #include <cstdint>
 
 namespace heroroad {
+
+// Original SWF cadence is confirmed as 24 FPS. Rules below are prototype rules,
+// not a claim that original collision, damage or animation has been recovered.
+constexpr int kLogicHz = 24;
+constexpr int kStageWidth = 960;
+constexpr int kStageHeight = 600;
+constexpr int kWorldWidth = 1920;
+
+struct InputFrame {
+    bool left = false;
+    bool right = false;
+    bool jumpPressed = false;
+    bool attackPressed = false;
+    bool jumpHeld = false;
+    bool attackHeld = false;
+    bool up = false;
+    bool down = false;
+    // keyArr[6] runskill plus keyArr[7..10] fastSkill("1".."4") in fightMain.as.
+    bool skillHeld = false;
+    bool fast1 = false;
+    bool fast2 = false;
+    bool fast3 = false;
+    bool fast4 = false;
+};
 
 // 对应 fightMain.as 中 teamArr 的顺序:第一位玩家后第二位玩家。0 号槽在每种
 // 模式下都是主机/主玩家,这让单人模式退化为"1 位玩家"特例,1 号槽从不被使用。

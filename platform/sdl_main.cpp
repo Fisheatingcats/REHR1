@@ -1884,6 +1884,34 @@ void draw(SDL_Renderer* renderer, const CharacterFrames& characterFrames, const 
         fill(renderer, p, playerColor);
         fill(renderer, {p.x + (player.facing > 0 ? 22 : 5), p.y + 9, 5, 5}, {17,27,40,255});
     }
+    // 本地双人:P2 采用战士贴图(characterFrames 的战士帧)或矩形占位,画在
+    // P2 的世界坐标处;贴图面向随 facing。P2 隐藏时(死亡)不绘制。
+    if (source && source->coop()) {
+        const SourceActor& p2 = source->hero2();
+        if (p2.body.hp > 0) {
+            const int p2x = p2.body.box.x - camera;
+            const int p2y = p2.body.box.y - cameraY;
+            const SDL_Color p2Color = p2.body.invulnerableTicks > 0 && battle.ticks() % 2 == 0
+                ? white : SDL_Color{120, 200, 120, 255}; // 绿色调区分 P2
+            if (characterFrames.ready) {
+                const int idx = std::clamp(p2.spriteFrame, 0, CharacterFrames::kCount - 1);
+                const int anchorX = p2x + p2.body.box.w / 2;
+                const SDL_Rect target{anchorX + (p2.body.facing > 0 ? -125 : 125 - 282),
+                                      p2y + p2.body.box.h - 161,
+                                      CharacterFrames::kCellW, CharacterFrames::kCellH};
+                SDL_Texture* frameTex = p2.body.facing > 0
+                    ? characterFrames.normal[size_t(idx)] : characterFrames.flipped[size_t(idx)];
+                SDL_RenderCopy(renderer, frameTex, nullptr, &target);
+                // P2 上方标记 "P2",与宠物名牌一致的位置。
+                if (hudFont.ready()) {
+                    char tag[4] = "P2";
+                    hudFont.draw(renderer, tag, p2x + p2.body.box.w / 2 - 8, p2y - 18, p2Color, 12);
+                }
+            } else {
+                fill(renderer, {p2x, p2y, p2.body.box.w, p2.body.box.h}, p2Color);
+            }
+        }
+    }
     // petRoleLoader sits above mainRoleLoader. The pet sprite is a root-timeline
     // picture selected by petrole.dealPic; its feet anchor is the loader point.
     const SourcePet* battlePet = source && source->battlePet().active ? &source->battlePet() : nullptr;
@@ -3133,6 +3161,50 @@ struct Input {
     bool fast1 = false, fast2 = false, fast3 = false, fast4 = false;
     bool prevZl = false, prevZr = false;
     void clear() { jump = attack = left = right = fast1 = fast2 = fast3 = fast4 = false; }
+    // 双人 P2 输入:直接用键盘第二套键(方向键 + 数字键盘)或第二手柄。
+    // 与 P1 的 consume 分开,避免共享边缘触发。P2 完全由自身键盘键(方向键等)
+    // 和 controller2 驱动,不混入 P1 的边缘状态。
+    InputFrame consumeCoop(SDL_GameController* controller2, const InputMapping& mapping) {
+        const auto* keys = SDL_GetKeyboardState(nullptr);
+        InputFrame frame;
+        frame.left = keyHeld(keys, mapping, BindAction::MoveLeft);
+        frame.right = keyHeld(keys, mapping, BindAction::MoveRight);
+        frame.jumpPressed = jump;
+        frame.jumpHeld = keyHeld(keys, mapping, BindAction::Jump);
+        frame.attackPressed = attack;
+        frame.attackHeld = keyHeld(keys, mapping, BindAction::Attack);
+        frame.up = keyHeld(keys, mapping, BindAction::Up);
+        frame.down = keyHeld(keys, mapping, BindAction::Down);
+        frame.skillHeld = keyHeld(keys, mapping, BindAction::Skill);
+        frame.fast1 = keyHeld(keys, mapping, BindAction::Fast1);
+        frame.fast2 = keyHeld(keys, mapping, BindAction::Fast2);
+        frame.fast3 = keyHeld(keys, mapping, BindAction::Fast3);
+        frame.fast4 = keyHeld(keys, mapping, BindAction::Fast4);
+        if (controller2) {
+            const int axis = SDL_GameControllerGetAxis(controller2, SDL_CONTROLLER_AXIS_LEFTX);
+            const int axisY = SDL_GameControllerGetAxis(controller2, SDL_CONTROLLER_AXIS_LEFTY);
+            frame.left |= axis < -10000 || isPadBindingActive(controller2, mapping.binding(BindAction::MoveLeft).pad);
+            frame.right |= axis > 10000 || isPadBindingActive(controller2, mapping.binding(BindAction::MoveRight).pad);
+            frame.up |= axisY < -10000 || isPadBindingActive(controller2, mapping.binding(BindAction::Up).pad);
+            frame.down |= axisY > 10000 || isPadBindingActive(controller2, mapping.binding(BindAction::Down).pad);
+            // P2 手柄:跳跃/攻击等边级直接从当前按键状态读取(双人下按一次触发,
+            // 与 P1 的事件边级行为一致——24Hz 逻辑 tick 内按住不会重复)。
+            frame.jumpHeld |= isPadBindingActive(controller2, mapping.binding(BindAction::Jump).pad);
+            frame.attackHeld |= isPadBindingActive(controller2, mapping.binding(BindAction::Attack).pad);
+            frame.skillHeld |= isPadBindingActive(controller2, mapping.binding(BindAction::Skill).pad);
+            frame.fast1 |= isPadBindingActive(controller2, mapping.binding(BindAction::Fast1).pad);
+            frame.fast2 |= isPadBindingActive(controller2, mapping.binding(BindAction::Fast2).pad);
+            frame.fast3 |= isPadBindingActive(controller2, mapping.binding(BindAction::Fast3).pad);
+            frame.fast4 |= isPadBindingActive(controller2, mapping.binding(BindAction::Fast4).pad);
+        }
+        clear(); // P2 的边缘触发也在此清空
+        return frame;
+    }
+    static bool keyHeld(const Uint8* keys, const InputMapping& mapping, BindAction action) {
+        const auto& b = mapping.binding(action);
+        return (b.key > 0 && b.key < SDL_NUM_SCANCODES && keys[b.key]) ||
+               (b.altKey > 0 && b.altKey < SDL_NUM_SCANCODES && keys[b.altKey]);
+    }
     InputFrame consume(SDL_GameController* controller, const InputMapping& mapping) {
         const auto* keys = SDL_GetKeyboardState(nullptr);
         const auto keyHeld = [keys, &mapping](BindAction action) -> bool {
@@ -3858,15 +3930,25 @@ int main(int argc, char** argv) {
         audio.music(id == 3 ? GameAudio::MusicLevel2 : id == 12 ? GameAudio::MusicLevel3 : GameAudio::MusicLevel1);
     }
     SDL_GameController* controller = nullptr;
+    SDL_GameController* controller2 = nullptr;
     const auto openController = [&]() {
         for (int i = 0; !controller && i < SDL_NumJoysticks(); ++i) {
             if (SDL_IsGameController(i)) { controller = SDL_GameControllerOpen(i); }
+        }
+        // P2 手柄:尽量打开第 2 个手柄(第 0 个已给 P1)。
+        for (int i = 1; !controller2 && i < SDL_NumJoysticks(); ++i) {
+            if (SDL_IsGameController(i) && SDL_GameControllerFromPlayerIndex(i) != controller) {
+                controller2 = SDL_GameControllerOpen(i);
+            }
         }
     };
     openController();
     Actor previous = battle.player();
     int previousCamera = battle.sourceScene() ? battle.sourceScene()->cameraX() : 0;
     Input input;
+    // 双人 P2 输入:独立边级。默认复用与 P1 相同的键位映射(第二个控制器或
+    // 相同键盘键),用不同的人控制时需换手柄/分键。双人未激活时为闲置。
+    Input inputCoop;
     Village village;
     AppScene appScene = entryAssets.background != nullptr ? AppScene::Entry : AppScene::Play;
     RoleSelection role;
@@ -3885,6 +3967,9 @@ int main(int argc, char** argv) {
     // entry menu (or previewing the village) must not clobber an existing save
     // with the CLI default career.
     bool sessionStarted = false;
+    // 本地双人标志:从主菜单「双人游戏」- 新游戏 开启。开启后所有场景重新创建
+    // 时都会带上 P2 主角。
+    bool coopActive = false;
     EntryOverlay entryOverlay = EntryOverlay::None;
     HelpBrowser helpBrowser;
     if ((smokeHelp || smokeMaker) && !entryAssets.overlaysReady) {
@@ -4057,6 +4142,7 @@ int main(int argc, char** argv) {
         if (battle.sourceScene()) {
             const SourceLevel current = battle.sourceScene()->level();
             battle.useSourceLevel(current, battle.sourceScene()->campaign());
+            if (coopActive) { battle.sourceScene()->setCoop(true); }
             previous = battle.player();
             previousCamera = battle.sourceScene()->cameraX();
         }
@@ -4070,6 +4156,13 @@ int main(int argc, char** argv) {
         if (command == EntryCommand::OpenSingle || command == EntryCommand::OpenTwo || command == EntryCommand::Back) { return; }
         if (command == EntryCommand::NewGame && pageBefore == EntryPage::Single) { beginRoleSelection(); return; }
         if (command == EntryCommand::Continue && pageBefore == EntryPage::Single) { continueGame(); return; }
+        // 双人游戏:新游戏直接用战士 P1(跳过选角),P2 由第二手柄/独立按键驱动。
+        // 与单人逻辑复用村庄/关卡流程,仅开启 coopActive。
+        if (command == EntryCommand::NewGame && pageBefore == EntryPage::Two) {
+            coopActive = true;
+            beginRoleSelection();
+            return;
+        }
         if (command == EntryCommand::Settings) {
             entryOverlay = EntryOverlay::KeyMap;
             openKeyMapOverlay(controller, keyMapUi, gamepadMode);
@@ -4091,6 +4184,8 @@ int main(int argc, char** argv) {
         SaveGame carried;
         if (carry && battle.sourceScene()) { carried = battle.sourceScene()->saveGame(); }
         battle.useSourceLevel(level, campaignLevel);
+        // 双人:每个场景都启用 P2 主角。
+        if (coopActive) { battle.sourceScene()->setCoop(true); }
         if (restore) {
             if (restore->generation > 0 && !battle.sourceScene()->applySaveGame(*restore)) {
                 std::fprintf(stderr, "Saved player state does not match the re-entered scene\n");
@@ -5323,6 +5418,14 @@ int main(int argc, char** argv) {
                     input.fast2 |= keymap.matchesKey(BindAction::Fast2, int(key));
                     input.fast3 |= keymap.matchesKey(BindAction::Fast3, int(key));
                     input.fast4 |= keymap.matchesKey(BindAction::Fast4, int(key));
+                    // 双人 P2 键盘输入:箭头方向键移动,Num lock 区 4/6 亦可;
+                    // `.` 跳,`/` 攻(在标准键位上与 WASD 分离)。
+                    if (coopActive) {
+                        inputCoop.left |= key == SDL_SCANCODE_LEFT || key == SDL_SCANCODE_KP_4;
+                        inputCoop.right |= key == SDL_SCANCODE_RIGHT || key == SDL_SCANCODE_KP_6;
+                        inputCoop.jump |= key == SDL_SCANCODE_PERIOD;
+                        inputCoop.attack |= key == SDL_SCANCODE_SLASH;
+                    }
                 }
             }
             if (event.type == SDL_CONTROLLERBUTTONDOWN && controller &&
@@ -5528,6 +5631,12 @@ int main(int argc, char** argv) {
                         else { ++petTip.frame; }
                     }
                     battle.tick(frame);
+                    // 双人模式:P2 在同一逻辑 tick 推进(战士轻量路径)。
+                    if (coopActive && battle.sourceScene() && !battle.sourceScene()->defeated()) {
+                        InputFrame frame2 = inputCoop.consumeCoop(controller2, keymap);
+                        PlayerInputs pair{{frame, frame2}};
+                        battle.tickCoop(pair);
+                    }
                     // checkNewSkill banners for --smoke-exp captures: grant
                     // after tick() (which clears events_) and before the event
                     // loop below consumes them.
